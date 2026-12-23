@@ -158,11 +158,23 @@ class AnthropicChat(_HttpLLM):
 
 
 _FIRST_SOURCE = re.compile(r'<source-(\w+) n="1"[^>\n]*>\n(.*?)\n</source-\1>', re.S)
+_QUESTION = re.compile(r"<question-(\w+)>\n(.*?)\n</question-\1>", re.S)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s")
+_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# Words the fake "rewrite" drops, so its output visibly differs from the question.
+_FILLER = frozenset(
+    "a an and are can could do does for how i in is it me of on please tell the to was what"
+    " when where which who why will would you".split()
+)
 
 
 class FakeLLM:
-    """Deterministic stand-in: quotes the first sentence of source [1] and cites it."""
+    """Deterministic stand-in for tests and offline demos.
+
+    Answering: quotes the first sentence of source [1] and cites it.
+    Query rewrite: the question's words minus filler, lower-cased.
+    HyDE: a one-sentence "passage" built from the question's words.
+    """
 
     def __init__(self, model: str = "fake-llm") -> None:
         self.model = model
@@ -170,15 +182,28 @@ class FakeLLM:
     async def complete(
         self, system: str, user: str, *, max_tokens: int, temperature: float
     ) -> LLMResult:
-        match = _FIRST_SOURCE.search(user)
-        if match is None:
-            text = NOT_IN_DOCUMENTS
+        if system.startswith("TASK: rewrite-query"):
+            text = " ".join(self._content_words(user))
+        elif system.startswith("TASK: hypothetical-passage"):
+            words = self._content_words(user)
+            text = f"This passage is about {' '.join(words)}." if words else ""
         else:
-            sentence = _SENTENCE_END.split(" ".join(match.group(2).split()), maxsplit=1)[0]
-            text = f"{sentence} [1]"
+            match = _FIRST_SOURCE.search(user)
+            if match is None:
+                text = NOT_IN_DOCUMENTS
+            else:
+                sentence = _SENTENCE_END.split(" ".join(match.group(2).split()), maxsplit=1)[0]
+                text = f"{sentence} [1]"
         return LLMResult(
             text=text,
             input_tokens=len((system + " " + user).split()),
             output_tokens=len(text.split()),
             cost_usd=0.0,
         )
+
+    @staticmethod
+    def _content_words(user: str) -> list[str]:
+        match = _QUESTION.search(user)
+        question = match.group(2) if match else ""
+        words = [w.rstrip(".-").lower() for w in _WORD.findall(question)]
+        return [w for w in words if w and w not in _FILLER]

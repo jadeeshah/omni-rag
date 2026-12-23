@@ -194,38 +194,169 @@ def _client(app, workspace) -> httpx.AsyncClient:
     )
 
 
-UNBUILT = [
-    {"retriever": {"mode": "hybrid", "top_k": 3}},
-    {"retriever": {"mode": "keyword", "top_k": 3}},
-    {"query": {"rewrite": True}},
-    {"reranker": {"name": "bge-reranker-base"}},
-]
+RUNBOOK = b"""# Pump runbook
+
+## Fault codes
+
+Fault code ZX-4471 means the coolant pump impeller has seized and must be replaced.
+
+## Routine checks
+
+Check the coolant level every morning before the first shift starts.
+"""
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-async def test_features_not_built_yet_are_rejected_clearly(pool, workspace, storage, indexed):
-    """422 whether or not anything is indexed, and nothing is spent or logged."""
+async def _indexed(client, queue, pool, storage, spec=None) -> dict:
+    """Upload both documents and build the index for `spec` (default SPEC)."""
+    for name, body in (("handbook.md", HANDBOOK), ("runbook.md", RUNBOOK)):
+        r = await client.post("/documents", files={"file": (name, body, "text/markdown")})
+        assert r.status_code in (200, 201)
+    cfg = (await client.post("/configs", json={"name": "base", "spec": spec or SPEC})).json()
+    queue.jobs.clear()
+    await client.post(f"/configs/{cfg['id']}/index")
+    assert set(await _run_worker(queue, pool, storage)) <= {"succeeded"}
+    return cfg
+
+
+async def _ask(client, spec: dict, question: str) -> dict:
+    r = await client.post("/configs", json={"name": "variant", "spec": spec})
+    assert r.status_code in (200, 201), r.text
+    r = await client.post(f"/configs/{r.json()['id']}/query", json={"question": question})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def _usage(pool, workspace_id) -> list[str]:
+    async with workspace_tx(pool, workspace_id) as conn:
+        rows = await conn.fetch("select kind from usage_log where kind <> 'embed_index'")
+    return sorted(r["kind"] for r in rows)
+
+
+async def test_keyword_config_answers_from_existing_chunks_with_no_embedding(
+    pool, workspace, storage
+):
     queue = QueueStub()
     app = create_app(pool=pool, storage=storage, redis=queue)
     async with _client(app, workspace) as client:
-        if indexed:
-            await client.post(
-                "/documents", files={"file": ("handbook.md", HANDBOOK, "text/markdown")}
-            )
-            base = (await client.post("/configs", json={"name": "base", "spec": SPEC})).json()
-            await client.post(f"/configs/{base['id']}/index")
-            assert await _run_worker(queue, pool, storage) == ["succeeded"]
-        for override in UNBUILT:
-            spec = {**SPEC, **override}
-            cfg = (await client.post("/configs", json={"name": "unbuilt", "spec": spec})).json()
-            r = await client.post(f"/configs/{cfg['id']}/query", json={"question": "leave?"})
-            assert r.status_code == 422, (override, r.text)
-            assert "week 3" in r.json()["detail"]
+        await _indexed(client, queue, pool, storage)
+        # Same parser and chunker as the indexed config, so its chunks are reused as they are.
+        body = await _ask(
+            client,
+            {**SPEC, "retriever": {"mode": "keyword", "top_k": 2}},
+            "What does fault code ZX-4471 mean?",
+        )
+    assert body["has_valid_citation"] and body["citations"][0]["filename"] == "runbook.md"
+    top = body["retrieved"][0]
+    assert "ZX-4471" in top["text"]
+    assert (top["keyword_rank"], top["vector_rank"], top["rerank_score"]) == (1, None, None)
+    assert body["transformed_query"] is None
+    assert await _usage(pool, workspace.id) == ["generate"]
+
+
+@pytest.mark.parametrize("store", ["pgvector", "qdrant"])
+async def test_hybrid_config_end_to_end_on_either_vector_store(
+    pool, workspace, storage, qdrant_memory, store
+):
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    spec = {
+        **SPEC,
+        "vector_store": {"name": store},
+        "retriever": {"mode": "hybrid", "top_k": 3, "alpha": 0.5, "candidate_pool": 20},
+    }
+    async with _client(app, workspace) as client:
+        cfg = await _indexed(client, queue, pool, storage, spec)
+        index = (await client.get(f"/configs/{cfg['id']}/index")).json()
+        assert index["status"] == "ready"
+        r = await client.post(
+            f"/configs/{cfg['id']}/query",
+            json={"question": "What does fault code ZX-4471 mean for the coolant pump?"},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    top = body["retrieved"][0]
+    assert body["citations"][0]["filename"] == "runbook.md" and "ZX-4471" in top["text"]
+    assert (top["vector_rank"], top["keyword_rank"]) == (1, 1)
+    assert top["score"] == pytest.approx(0.5 / 61 + 0.5 / 61)
+    assert len(body["retrieved"]) == 3
+    assert [c["score"] for c in body["retrieved"]] == sorted(
+        (c["score"] for c in body["retrieved"]), reverse=True
+    )
+    assert await _usage(pool, workspace.id) == ["embed_query", "generate"]
+
+
+async def test_rewrite_hyde_and_reranker_through_the_api(pool, workspace, storage):
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    question = "Please tell me how many days of annual leave employees receive?"
+    async with _client(app, workspace) as client:
+        await _indexed(client, queue, pool, storage)
+
+        rewrite = await _ask(client, {**SPEC, "query": {"mode": "rewrite"}}, question)
+        assert rewrite["transformed_query"] == "many days annual leave employees receive"
+        assert rewrite["citations"][0]["filename"] == "handbook.md"
+
+        hyde = await _ask(client, {**SPEC, "query": {"mode": "hyde"}}, question)
+        assert hyde["transformed_query"].startswith("This passage is about many days annual")
+        assert hyde["citations"][0]["filename"] == "handbook.md"
+
+        reranked = await _ask(
+            client,
+            {
+                **SPEC,
+                "retriever": {"mode": "hybrid", "top_k": 3},
+                "reranker": {"provider": "fake", "model": "fake-rr", "top_n": 1},
+            },
+            question,
+        )
+        assert len(reranked["retrieved"]) == 1 and reranked["retrieved"][0]["rerank_score"] > 0
+        assert "annual leave" in reranked["retrieved"][0]["text"]
+        assert [c["n"] for c in reranked["citations"]] == [1]
+        assert set(reranked["stage_latency_ms"]) == {"transform", "retrieve", "rerank", "generate"}
+    assert await _usage(pool, workspace.id) == sorted(
+        ["embed_query", "generate"] * 3 + ["query_transform"] * 2 + ["rerank"]
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"retriever": {"top_k": 3}, "reranker": {"provider": "fake", "model": "fake", "top_n": 4}},
+        {"retriever": {"mode": "keyword"}, "query": {"mode": "hyde"}},
+        {"reranker": {"name": "bge-reranker-base"}},
+        {"reranker": {"provider": "cohere", "model": "rerank-imaginary"}},
+        {"reranker": {"provider": "sentence-transformers", "model": "someone/anything"}},
+        {"query": {"mode": "translate"}},
+        {"retriever": {"mode": "hybrid", "candidate_pool": 5000}},
+    ],
+)
+async def test_bad_stage_combinations_are_rejected_when_the_config_is_created(
+    pool, workspace, storage, override
+):
+    app = create_app(pool=pool, storage=storage, redis=QueueStub())
+    async with _client(app, workspace) as client:
+        r = await client.post("/configs", json={"name": "bad", "spec": {**SPEC, **override}})
+    assert r.status_code == 422, r.text
+
+
+async def test_reranker_without_its_key_is_503_before_any_spend(
+    pool, workspace, storage, monkeypatch
+):
+    from omni_rag.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "cohere_api_key", None)
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    spec = {**SPEC, "reranker": {"provider": "cohere", "model": "rerank-v3.5", "top_n": 2}}
+    async with _client(app, workspace) as client:
+        await _indexed(client, queue, pool, storage)
+        cfg = (await client.post("/configs", json={"name": "co", "spec": spec})).json()
+        r = await client.post(f"/configs/{cfg['id']}/query", json={"question": "annual leave?"})
+    assert r.status_code == 503
+    assert r.json() == {"detail": "model provider 'cohere' is not available on this server"}
+    assert await _usage(pool, workspace.id) == []
     async with workspace_tx(pool, workspace.id) as conn:
         assert await conn.fetchval("select count(*) from query_logs") == 0
-        assert (
-            await conn.fetchval("select count(*) from usage_log where kind <> 'embed_index'") == 0
-        )
 
 
 async def test_missing_provider_key_is_503_without_detail(pool, workspace, storage, monkeypatch):

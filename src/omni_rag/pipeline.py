@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from uuid import UUID
 
@@ -13,6 +13,7 @@ import asyncpg
 
 from omni_rag.config_spec import PipelineSpec
 from omni_rag.db import workspace_tx
+from omni_rag.embedders._http import ProviderError
 from omni_rag.generation.citations import is_refusal, parse_citations
 from omni_rag.generation.errors import ProviderNotConfigured
 from omni_rag.generation.prompts import (
@@ -21,6 +22,8 @@ from omni_rag.generation.prompts import (
     get_system_prompt,
     new_nonce,
 )
+from omni_rag.query_transform import transform_query
+from omni_rag.rerank.base import Reranker
 from omni_rag.retrieval import RetrievedChunk, retrieve
 from omni_rag.settings import get_settings
 from omni_rag.tracing import Trace, export_to_langfuse
@@ -46,7 +49,7 @@ class Answer:
     citations: list[Citation]
     refused: bool
     has_valid_citation: bool  # False flags an answer that is neither cited nor a refusal
-    retrieved: list[RetrievedChunk]
+    retrieved: list[RetrievedChunk]  # the chunks sent to the model, in citation order
     latency_ms: int
     stage_latency_ms: dict[str, float]
     input_tokens: int
@@ -54,6 +57,9 @@ class Answer:
     cost_usd: float
     trace_id: str
     query_log_id: UUID | None = None
+    # Output of the query transform (rewritten query or HyDE passage); None when
+    # the config has no transform or it fell back to the question.
+    transformed_query: str | None = None
     trace: dict[str, object] = field(default_factory=dict, repr=False)
 
 
@@ -75,23 +81,22 @@ async def answer(
     deployment_id: UUID | None = None,
     embedder: Embedder | None = None,
     llm: LLM | None = None,
+    reranker: Reranker | None = None,
     log: bool = True,
 ) -> Answer:
-    # Not built yet: fail before spending anything, indexed or not.
-    if spec.retriever.mode != "vector":
-        raise NotImplementedError(
-            f"retriever mode {spec.retriever.mode!r} arrives in week 3; use 'vector'"
-        )
-    if spec.query.rewrite:
-        raise NotImplementedError("query rewrite arrives in week 3; set query.rewrite to false")
-    if spec.reranker is not None:
-        raise NotImplementedError("reranking arrives in week 3; remove the reranker from the spec")
-
-    if embedder is None:
-        embedder = _resolve_embedder(spec)
-    # Resolved before any spend: a generator with no key fails here, not after the embed.
+    # Every stage the config names is resolved before any spend: a missing key or
+    # package for the generator, reranker, embedder or vector store fails here.
     generator: LLM = llm if llm is not None else _resolve_llm(spec)
-    store = get_vector_store(spec.vector_store, pool=pool)
+    if spec.reranker is not None and reranker is None:
+        reranker = _resolve_reranker(spec)
+    store: VectorStore | None = None
+    if spec.retriever.mode == "keyword":
+        # Keyword retrieval reads Postgres only: no embedder and no vector store at query time.
+        embedder = None
+    else:
+        if embedder is None:
+            embedder = _resolve_embedder(spec)
+        store = get_vector_store(spec.vector_store, pool=pool)
 
     usage: list[_Usage] = []
     usage_logged = False
@@ -103,6 +108,7 @@ async def answer(
             spec,
             embedder,
             generator,
+            reranker if spec.reranker is not None else None,
             store,
             usage,
             config_id=config_id,
@@ -138,6 +144,12 @@ def _resolve_llm(spec: PipelineSpec) -> LLM:
     return resolve_llm(spec)
 
 
+def _resolve_reranker(spec: PipelineSpec) -> Reranker | None:
+    from omni_rag.registry import resolve_reranker
+
+    return resolve_reranker(spec)
+
+
 async def _log_usage(
     conn: asyncpg.Connection, workspace_id: UUID, config_id: UUID, usage: list[_Usage]
 ) -> None:
@@ -153,9 +165,10 @@ async def _run(
     workspace_id: UUID,
     question: str,
     spec: PipelineSpec,
-    embedder: Embedder,
+    embedder: Embedder | None,
     generator: LLM,
-    store: VectorStore,
+    reranker: Reranker | None,
+    store: VectorStore | None,
     usage: list[_Usage],
     *,
     config_id: UUID,
@@ -164,42 +177,105 @@ async def _run(
 ) -> Answer:
     trace = Trace()
     started = time.perf_counter()
+    asked = question  # logged exactly as received
+    question = question.strip()
+    mode = spec.retriever.mode
 
-    with trace.span("transform", config_hash=spec.spec_hash, rewrite=False) as span:
-        query = question.strip()
-        span.set(query_chars=len(query))
+    # Each DB step is its own short transaction; none stays open across a model call.
+    # With no chunks for this config there is nothing to find, so no model is paid
+    # for: not the transform, not the query embedding.
+    async with workspace_tx(pool, workspace_id) as conn:
+        has_chunks = await conn.fetchval(
+            "select exists (select 1 from chunks where chunk_config_hash = $1)",
+            spec.chunk_config_hash,
+        )
+
+    with trace.span("transform", config_hash=spec.spec_hash, mode=spec.query.mode) as span:
+        transformed = await transform_query(
+            generator, question, spec.query.mode if has_chunks else "none"
+        )
+        if transformed.result is not None:
+            r = transformed.result
+            usage.append(
+                _Usage(
+                    "query_transform", generator.model, r.input_tokens + r.output_tokens, r.cost_usd
+                )
+            )
+            span.set(
+                model=generator.model,
+                input_tokens=r.input_tokens,
+                output_tokens=r.output_tokens,
+                cost_usd=r.cost_usd,
+            )
+        span.set(
+            query_chars=len(question),
+            transformed=transformed.output is not None,
+            output=transformed.output,
+            fallback=transformed.fallback_reason,
+        )
 
     chunks: list[RetrievedChunk] = []
     with trace.span(
         "retrieve",
         config_hash=spec.spec_hash,
-        mode=spec.retriever.mode,
+        mode=mode,
         top_k=spec.retriever.top_k,
-        embed_model=embedder.model,
-        vector_store=store.name,
+        embed_model=embedder.model if embedder else None,
+        vector_store=store.name if store else None,
+        indexed=bool(has_chunks),
     ) as span:
-        # Each DB step is its own short transaction; none stays open across a model call.
-        # With no chunks for this config there is nothing to find in any store, so
-        # the query embedding is not paid for.
-        async with workspace_tx(pool, workspace_id) as conn:
-            has_chunks = await conn.fetchval(
-                "select exists (select 1 from chunks where chunk_config_hash = $1)",
-                spec.chunk_config_hash,
+        if has_chunks:
+            vector: list[float] | None = None
+            if embedder is not None:
+                embedded = await embedder.embed([transformed.embed_text])
+                usage.append(
+                    _Usage("embed_query", embedder.model, embedded.tokens, embedded.cost_usd)
+                )
+                vector = embedded.vectors[0]
+                span.set(tokens=embedded.tokens, cost_usd=embedded.cost_usd)
+            chunks = await retrieve(
+                pool, workspace_id, spec, store, vector, query_text=transformed.keyword_text
             )
-        if not has_chunks:
-            span.set(indexed=False)
-        else:
-            embedded = await embedder.embed([query])
-            usage.append(_Usage("embed_query", embedder.model, embedded.tokens, embedded.cost_usd))
-            chunks = await retrieve(pool, workspace_id, spec, store, embedded.vectors[0])
-            span.set(indexed=True, tokens=embedded.tokens, cost_usd=embedded.cost_usd)
         span.set(
             chunk_ids=[str(c.chunk_id) for c in chunks],
-            scores=[round(c.score, 4) for c in chunks],
+            scores=[round(c.score, 6) for c in chunks],
+            vector_ranks=[c.vector_rank for c in chunks],
+            keyword_ranks=[c.keyword_rank for c in chunks],
         )
 
-    with trace.span("rerank", skipped=True):
-        pass
+    if reranker is None or spec.reranker is None or not chunks:
+        with trace.span("rerank", skipped=True):
+            pass
+    else:
+        with trace.span(
+            "rerank",
+            config_hash=spec.spec_hash,
+            provider=spec.reranker.provider,
+            model=reranker.model,
+            candidates=len(chunks),
+            top_n=spec.reranker.top_n,
+        ) as span:
+            # Scored against the user's own question, not the transformed query.
+            ranked = await reranker.rerank(question, [c.text for c in chunks])
+            usage.append(_Usage("rerank", reranker.model, ranked.units, ranked.cost_usd))
+            if len(ranked.scores) != len(chunks):
+                raise ProviderError(
+                    f"reranker returned {len(ranked.scores)} scores for {len(chunks)} chunks"
+                )
+            # Best first; ties keep retrieval order. From here on this is the order
+            # the model sees, so it is also the order citations number.
+            order = sorted(range(len(chunks)), key=lambda i: (-ranked.scores[i], i))
+            chunks = [
+                replace(chunks[i], rerank_score=ranked.scores[i])
+                for i in order[: spec.reranker.top_n]
+            ]
+            span.set(
+                kept=len(chunks),
+                chunk_ids=[str(c.chunk_id) for c in chunks],
+                scores=[round(c.rerank_score or 0.0, 6) for c in chunks],
+                units=ranked.units,
+                cost_usd=ranked.cost_usd,
+            )
 
     input_tokens = output_tokens = 0
     with trace.span("generate", config_hash=spec.spec_hash, model=spec.generator.model) as span:
@@ -208,9 +284,10 @@ async def _run(
             span.set(skipped=True, reason="no chunks retrieved")
         else:
             nonce = new_nonce()  # delimits sources so document text cannot forge one
+            # The model answers the original question, whatever the transform produced.
             result = await generator.complete(
                 get_system_prompt(spec.generator.prompt_id, nonce),
-                build_user_prompt(query, chunks, nonce),
+                build_user_prompt(question, chunks, nonce),
                 max_tokens=spec.generator.max_tokens,
                 temperature=spec.generator.temperature,
             )
@@ -255,7 +332,7 @@ async def _run(
                 workspace_id,
                 deployment_id,
                 config_id,
-                question,
+                asked,
                 text,
                 [c.chunk_id for c in chunks],
                 latency_ms,
@@ -266,9 +343,7 @@ async def _run(
             await _log_usage(conn, workspace_id, config_id, usage)
         settings = get_settings()
         if settings.langfuse_public_key and settings.langfuse_secret_key:
-            await asyncio.to_thread(
-                export_to_langfuse, trace, settings, input=question, output=text
-            )
+            await asyncio.to_thread(export_to_langfuse, trace, settings, input=asked, output=text)
 
     return Answer(
         text=text,
@@ -283,6 +358,7 @@ async def _run(
         cost_usd=cost_usd,
         trace_id=trace.trace_id,
         query_log_id=query_log_id,
+        transformed_query=transformed.output,
         trace=trace_json,
     )
 

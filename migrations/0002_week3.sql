@@ -13,3 +13,10 @@ alter table usage_log drop constraint usage_log_kind_check;
 alter table usage_log add constraint usage_log_kind_check check (
   kind in ('embed_index', 'embed_query', 'generate', 'query_transform', 'rerank', 'eval_generate')
 );
+
+-- The sweeper also recovers eval-generation jobs whose worker died.
+create or replace function workspaces_with_active_jobs() returns setof uuid
+language sql security definer set search_path = public, pg_temp as $$
+  select distinct j.workspace_id from public.jobs j
+  where j.kind in ('ingest_document', 'generate_eval_cases') and j.status in ('queued', 'running')
+$$;

@@ -7,7 +7,13 @@ from typing import Any
 import asyncpg
 from fastapi import FastAPI
 
-from omni_rag.api import routes_configs, routes_documents, routes_jobs, routes_pipeline
+from omni_rag.api import (
+    routes_configs,
+    routes_documents,
+    routes_evalsets,
+    routes_jobs,
+    routes_pipeline,
+)
 from omni_rag.api.upload_guard import UploadGuard
 from omni_rag.db import create_pool
 from omni_rag.settings import get_settings
@@ -54,4 +60,6 @@ def create_app(
     app.include_router(routes_configs.router)
     app.include_router(routes_jobs.router)
     app.include_router(routes_pipeline.router)
+    app.include_router(routes_evalsets.router)
+    app.include_router(routes_evalsets.cases_router)
     return app

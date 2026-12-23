@@ -4,6 +4,7 @@ optional dependencies load only when a config asks for them."""
 from dataclasses import dataclass
 
 from omni_rag.config_spec import PipelineSpec
+from omni_rag.rerank.base import Reranker
 from omni_rag.types import LLM, Chunker, Embedder, Parser
 
 
@@ -36,3 +37,11 @@ def resolve_llm(spec: PipelineSpec) -> LLM:
     from omni_rag.generation import get_llm
 
     return get_llm(spec.generator)
+
+
+def resolve_reranker(spec: PipelineSpec) -> Reranker | None:
+    if spec.reranker is None:
+        return None
+    from omni_rag.rerank import get_reranker
+
+    return get_reranker(spec.reranker)

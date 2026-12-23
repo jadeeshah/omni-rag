@@ -17,6 +17,8 @@ from omni_rag.settings import get_settings
 # in a registry shared by all workspaces, so free-form names are not accepted.
 # Kept in step with the price/dimension table in embedders/openai.py by a test.
 OPENAI_EMBEDDING_MODELS = ("text-embedding-3-small", "text-embedding-3-large")
+# Kept in step with the price table in rerank/cohere.py by a test.
+COHERE_RERANK_MODELS = ("rerank-v3.5", "rerank-english-v3.0", "rerank-multilingual-v3.0")
 FAKE_MODEL_PATTERN = re.compile(r"^fake(-[a-z0-9]{1,24})?$")
 PROMPT_IDS = ("cite-v1",)
 
@@ -80,17 +82,67 @@ class VectorStoreSpec(_Stage):
 
 class RetrieverSpec(_Stage):
     mode: Literal["vector", "keyword", "hybrid"] = "vector"
-    top_k: int = Field(default=5, ge=1, le=200)
-    alpha: float = Field(default=0.5, ge=0.0, le=1.0)
+    top_k: int = Field(default=5, ge=1, le=200, description="chunks returned by retrieval")
+    alpha: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="hybrid only: weight of the vector list in the fusion;"
+        " 1.0 = vector only, 0.0 = keyword only",
+    )
+    candidate_pool: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="hybrid only: candidates fetched from each of the vector and keyword"
+        " searches before fusion (never fewer than top_k)",
+    )
 
 
 class RerankerSpec(_Stage):
-    name: str
-    top_n: int = Field(default=5, ge=1, le=100)
+    provider: Literal["sentence-transformers", "cohere", "fake"]
+    model: str
+    top_n: int = Field(default=5, ge=1, le=100, description="chunks kept after reranking")
+
+    @model_validator(mode="after")
+    def _model_is_allowed(self) -> "RerankerSpec":
+        if self.provider == "fake":
+            if not FAKE_MODEL_PATTERN.fullmatch(self.model):
+                raise ValueError("fake reranker model must look like 'fake' or 'fake-<name>'")
+            return self
+        if self.provider == "cohere":
+            allowed: tuple[str, ...] = COHERE_RERANK_MODELS
+        else:
+            # Local model names are downloaded and loaded by the server, so not free-form.
+            allowed = tuple(get_settings().allowed_reranker_models)
+        if self.model not in allowed:
+            raise ValueError(
+                f"reranker model {self.model!r} is not allowed for provider"
+                f" {self.provider!r}; allowed: {sorted(allowed)}"
+            )
+        return self
 
 
 class QuerySpec(_Stage):
-    rewrite: bool = False
+    """What happens to the question before retrieval. The generator model does it.
+
+    `rewrite` turns the question into a standalone search query, used for both
+    vector and keyword retrieval. `hyde` writes a short hypothetical answer and
+    embeds that instead of the question (vector side only). The answer prompt
+    always gets the original question.
+    """
+
+    mode: Literal["none", "rewrite", "hyde"] = "none"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_the_week_one_shape(cls, data: Any) -> Any:
+        # Configs stored before this field existed hold {"rewrite": bool}; they must
+        # still load, or listing a workspace's configs would fail.
+        if isinstance(data, dict) and "rewrite" in data and "mode" not in data:
+            rest = {k: v for k, v in data.items() if k != "rewrite"}
+            return {**rest, "mode": "rewrite" if data["rewrite"] is True else "none"}
+        return data
 
 
 class GeneratorSpec(_Stage):
@@ -118,6 +170,20 @@ class PipelineSpec(_Stage):
     reranker: RerankerSpec | None = None
     query: QuerySpec = QuerySpec()
     generator: GeneratorSpec = GeneratorSpec()
+
+    @model_validator(mode="after")
+    def _stages_fit_together(self) -> "PipelineSpec":
+        if self.reranker is not None and self.reranker.top_n > self.retriever.top_k:
+            raise ValueError(
+                "reranker.top_n must be at most retriever.top_k: the reranker can only"
+                " keep chunks that retrieval returned"
+            )
+        if self.query.mode == "hyde" and self.retriever.mode == "keyword":
+            raise ValueError(
+                "query mode 'hyde' needs vector retrieval: the hypothetical passage is only"
+                " embedded, so with retriever mode 'keyword' it would be paid for and unused"
+            )
+        return self
 
     def canonical(self) -> dict[str, Any]:
         return self.model_dump(mode="json")

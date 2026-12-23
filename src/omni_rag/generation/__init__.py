@@ -6,8 +6,10 @@ from omni_rag.generation.clients import AnthropicChat, FakeLLM, OpenAIChat
 from omni_rag.generation.errors import ProviderNotConfigured
 from omni_rag.generation.prompts import (
     NOT_IN_DOCUMENTS,
+    build_question_prompt,
     build_user_prompt,
     get_system_prompt,
+    get_transform_system_prompt,
     new_nonce,
 )
 from omni_rag.settings import get_settings
@@ -19,9 +21,11 @@ __all__ = [
     "FakeLLM",
     "OpenAIChat",
     "ProviderNotConfigured",
+    "build_question_prompt",
     "build_user_prompt",
     "get_llm",
     "get_system_prompt",
+    "get_transform_system_prompt",
     "is_refusal",
     "new_nonce",
     "parse_citations",

@@ -20,6 +20,7 @@ from uuid import UUID
 import asyncpg
 
 from omni_rag.db import workspace_tx
+from omni_rag.evalsets.generate import GENERATE_JOB_KIND
 from omni_rag.ingest import INGEST_JOB_KIND, refresh_index_status
 from omni_rag.jobs import mark_failed_attempt
 from omni_rag.worker.enqueue import enqueue_ingest_job
@@ -49,8 +50,19 @@ async def sweep_workspace(
             INGEST_JOB_KIND,
             running_stale_after,
         )
+        # Eval generation keeps its progress in the job payload and is not
+        # re-run by the sweeper: a run whose worker died is failed for good, and
+        # a new generate request picks up the passages it had not covered.
+        dead_generation = await conn.fetch(
+            "update jobs set status = 'failed', finished_at = now(),"
+            " error = 'worker stopped responding (no result recorded)'"
+            " where kind = $1 and status = 'running' and started_at < now() - $2::interval"
+            " returning id",
+            GENERATE_JOB_KIND,
+            running_stale_after,
+        )
     released: list[UUID] = []  # back to queued; known not to be running
-    failed = 0
+    failed = len(dead_generation)
     for row in stuck:
         final = await mark_failed_attempt(
             pool, workspace_id, row["id"], "worker stopped responding (no result recorded)"

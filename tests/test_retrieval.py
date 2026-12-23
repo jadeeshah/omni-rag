@@ -162,14 +162,114 @@ async def test_never_indexed_model_returns_nothing(pool, workspace):
     assert await _search(pool, workspace.id, spec, "battery") == []
 
 
-@pytest.mark.parametrize("mode", ["keyword", "hybrid"])
-async def test_keyword_and_hybrid_not_implemented_yet(pool, workspace, mode):
+KEYWORD_TEXTS = [
+    "The warranty covers battery replacement for two years.",
+    "Battery replacement requires an authorised service centre. Battery packs are recycled.",
+    "Quarterly revenue grew twelve percent on cloud sales.",
+    "Error code ZX-4471 means the coolant pump has failed.",
+]
+
+
+def _keyword_spec(**retriever) -> PipelineSpec:
     from omni_rag.config_spec import RetrieverSpec
 
-    spec = make_spec(retriever=RetrieverSpec(mode=mode))
-    store = get_vector_store(spec.vector_store, pool=pool)
-    with pytest.raises(NotImplementedError, match="week 3"):
-        await retrieve(pool, workspace.id, spec, store, [0.0] * 64)
+    return make_spec(retriever=RetrieverSpec(mode="keyword", **retriever))
+
+
+async def _keyword(pool, workspace_id, spec, question: str):
+    # No store and no vector: keyword retrieval must not need either.
+    return await retrieve(pool, workspace_id, spec, None, query_text=question)
+
+
+async def test_keyword_ranks_by_term_matches_and_uses_or_semantics(pool, workspace):
+    spec = _keyword_spec()
+    ids = await seed_chunks(pool, workspace.id, spec, KEYWORD_TEXTS, embed=False)
+
+    # A natural-language question: no chunk contains every word, so an AND would find nothing.
+    hits = await _keyword(pool, workspace.id, spec, "How long does the battery warranty last?")
+    assert [h.chunk_id for h in hits] == [ids[0], ids[1]]  # two matching terms beat one
+    assert [h.keyword_rank for h in hits] == [1, 2]
+    assert all(h.vector_rank is None for h in hits)
+    assert hits[0].score > hits[1].score > 0
+
+    # Stemming: "batteries" finds "battery"; more occurrences rank higher.
+    hits = await _keyword(pool, workspace.id, spec, "batteries")
+    assert [h.chunk_id for h in hits] == [ids[1], ids[0]]
+
+    # An exact identifier.
+    hits = await _keyword(pool, workspace.id, spec, "what is ZX-4471?")
+    assert [h.chunk_id for h in hits] == [ids[3]]
+
+
+async def test_keyword_top_k_and_deterministic_tie_break(pool, workspace):
+    spec = _keyword_spec(top_k=3)
+    ids = await seed_chunks(pool, workspace.id, spec, ["coolant pump"] * 6, embed=False)
+    first = await _keyword(pool, workspace.id, spec, "coolant")
+    assert len(first) == 3 and set(h.chunk_id for h in first) <= set(ids)
+    assert [h.chunk_id for h in first] == [
+        h.chunk_id for h in await _keyword(pool, workspace.id, spec, "coolant")
+    ]
+    # Equal scores: ordered by chunk id.
+    assert [h.chunk_id for h in first] == sorted(h.chunk_id for h in first)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "the of and is a",  # stop words only
+        "?!... --- ;;; ()",  # punctuation only
+        "",
+        "   ",
+        "' | & ! ( ) : * <-> \\ \"",  # tsquery operators
+        "'; drop table chunks; --",
+        "battery' | 'revenue",
+        "a:*b & !c | (d",
+        "\\'\\' OR 1=1",
+        "x" * 4000,
+    ],
+)
+async def test_keyword_survives_hostile_and_empty_questions(pool, workspace, question):
+    spec = _keyword_spec()
+    await seed_chunks(pool, workspace.id, spec, KEYWORD_TEXTS, embed=False)
+    hits = await _keyword(pool, workspace.id, spec, question)  # must not raise
+    assert isinstance(hits, list)
+    if not any(ch.isalnum() for ch in question) or question.startswith("the of"):
+        assert hits == []
+    async with workspace_tx(pool, workspace.id) as conn:  # and nothing was dropped
+        assert await conn.fetchval("select count(*) from chunks") == len(KEYWORD_TEXTS)
+
+
+async def test_operator_characters_in_a_question_are_text_not_operators(pool, workspace):
+    spec = _keyword_spec()
+    ids = await seed_chunks(pool, workspace.id, spec, KEYWORD_TEXTS, embed=False)
+    # "!battery" must not negate, "&" must not require both: it is still an OR of words.
+    hits = await _keyword(pool, workspace.id, spec, "!battery & revenue")
+    assert {h.chunk_id for h in hits} == {ids[0], ids[1], ids[2]}
+
+
+async def test_keyword_is_isolated_by_workspace_and_config(pool, make_workspace):
+    a, b = await make_workspace(), await make_workspace()
+    spec = _keyword_spec()
+    other = make_spec(
+        chunker=ChunkerSpec(name="fixed", size=256, overlap=0), retriever=spec.retriever
+    )
+    mine = await seed_chunks(pool, a.id, spec, ["battery warranty in workspace a"], embed=False)
+    await seed_chunks(pool, b.id, spec, ["battery warranty in workspace b"], embed=False)
+    other_ids = await seed_chunks(
+        pool, a.id, other, ["battery warranty, other chunker"], embed=False
+    )
+
+    assert [h.chunk_id for h in await _keyword(pool, a.id, spec, "battery")] == mine
+    assert [h.chunk_id for h in await _keyword(pool, a.id, other, "battery")] == other_ids
+
+
+async def test_vector_and_hybrid_need_a_store_and_a_vector(pool, workspace):
+    from omni_rag.config_spec import RetrieverSpec
+
+    for mode in ("vector", "hybrid"):
+        spec = make_spec(retriever=RetrieverSpec(mode=mode))
+        with pytest.raises(ValueError, match="needs a vector store"):
+            await retrieve(pool, workspace.id, spec, None, query_text="battery")
 
 
 class _LeakyStore:

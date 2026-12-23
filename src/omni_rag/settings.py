@@ -27,9 +27,17 @@ class Settings(BaseSettings):
         "BAAI/bge-small-en-v1.5",
     ]
 
+    # Cross-encoder models a config may name for local reranking.
+    allowed_reranker_models: list[str] = [
+        "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "BAAI/bge-reranker-base",
+    ]
+
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     anthropic_api_key: str | None = None
+    cohere_api_key: str | None = None
+    cohere_base_url: str = "https://api.cohere.com"
 
     # Qdrant, for configs with vector_store "qdrant". `qdrant_location` selects the
     # client's embedded mode (":memory:" or a local path): one process only, so

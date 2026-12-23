@@ -98,8 +98,6 @@ async def query_config(config_id: UUID, body: QueryBody, auth: Auth, pool: Pool)
         raise not_found("config") from None
     try:
         result = await answer(pool, auth.workspace_id, body.question, spec, config_id=config_id)
-    except NotImplementedError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     except ProviderNotConfigured as exc:
         raise _not_available(config_id, exc) from exc
     except ProviderError as exc:
@@ -110,6 +108,7 @@ async def query_config(config_id: UUID, body: QueryBody, auth: Auth, pool: Pool)
         ) from exc
     return {
         "answer": result.text,
+        "transformed_query": result.transformed_query,
         "refused": result.refused,
         "has_valid_citation": result.has_valid_citation,
         "citations": [dataclasses.asdict(c) for c in result.citations],
@@ -119,6 +118,9 @@ async def query_config(config_id: UUID, body: QueryBody, auth: Auth, pool: Pool)
                 "document_id": r.document_id,
                 "filename": r.filename,
                 "score": r.score,
+                "vector_rank": r.vector_rank,
+                "keyword_rank": r.keyword_rank,
+                "rerank_score": r.rerank_score,
                 "page_start": r.page_start,
                 "page_end": r.page_end,
                 "heading_path": r.heading_path,

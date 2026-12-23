@@ -12,6 +12,7 @@ from omni_rag.db import create_pool
 from omni_rag.ingest import ingest_document, load_spec, refresh_index_status
 from omni_rag.jobs import mark_failed_attempt, mark_succeeded, start_attempt
 from omni_rag.settings import get_settings
+from omni_rag.worker.evalgen import generate_eval_cases_task
 from omni_rag.worker.sweeper import JOB_TIMEOUT_SECONDS, sweep_task
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,10 @@ async def on_shutdown(ctx: dict[str, Any]) -> None:
 
 
 class WorkerSettings:
-    functions: ClassVar[list[Any]] = [func(ingest_document_task, max_tries=ARQ_MAX_TRIES)]
+    functions: ClassVar[list[Any]] = [
+        func(ingest_document_task, max_tries=ARQ_MAX_TRIES),
+        func(generate_eval_cases_task, max_tries=ARQ_MAX_TRIES),
+    ]
     cron_jobs: ClassVar[list[Any]] = [
         cron(sweep_task, minute=set(range(0, 60, 5)), run_at_startup=True)
     ]

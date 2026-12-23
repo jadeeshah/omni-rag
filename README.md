@@ -4,12 +4,11 @@ A RAG tuning lab. Ingest a corpus, describe a pipeline as a versioned config
 (parser, chunker, embedder, vector store, retriever, generator), measure configs against one
 eval set, and promote the winner to a production endpoint.
 
-**Status: weeks 1-2 of 6.** Built so far: multi-tenant foundations, ingestion,
-and a baseline query path with citations and tracing. Not built yet: keyword
-and hybrid retrieval, reranking, query rewrite, the eval set and runner, run
-comparison, the control panel, deployments, feedback, rate limits and the CI
-eval gate. Configs that ask for an unbuilt feature are rejected with a clear
-error.
+**Status: weeks 1-3 of 6.** Built so far: multi-tenant foundations, ingestion,
+vector, keyword and hybrid retrieval, reranking, query rewrite, answers with
+citations and tracing, and eval-set generation with review. Not built yet: the
+eval runner and metrics, run comparison, the control panel, deployments,
+feedback, rate limits and the CI eval gate.
 
 ## What works today
 
@@ -32,9 +31,18 @@ error.
   `qdrant`. Postgres stays the system of record for chunk text and metadata; a
   store holds only vectors and the ids needed to filter. Two configs that
   differ only in their store share parsed docs and chunks.
-- **Query.** `answer(question, config)` retrieves by vector similarity,
-  generates with numbered citations, flags answers with no valid citation, and
-  refuses when the documents lack the answer. Each stage is a span in the trace.
+- **Retrieval.** `vector`, `keyword` (Postgres full-text) or `hybrid`, which
+  fuses the two with reciprocal rank fusion weighted by `alpha`. Keyword search
+  always runs in Postgres, whichever vector store the config uses.
+- **Query transform and reranking.** Optional query rewrite or HyDE before
+  retrieval, and an optional reranker (local cross-encoder or Cohere) after it.
+- **Query.** `answer(question, config)` generates with numbered citations,
+  flags answers with no valid citation, and refuses when the documents lack the
+  answer. Each stage is a span in the trace, with its cost and latency.
+- **Eval sets.** Passages are sampled independently of any chunker; an LLM
+  writes paraphrased questions; gold evidence is stored as quoted passages, not
+  chunk ids. Cases are reviewed (accept, edit, reject), sets are frozen, and a
+  new version copies the accepted cases.
 
 ## Run it locally
 
@@ -80,7 +88,9 @@ production) and use the offline providers:
 | `chunker` | `name`: `fixed`, `recursive`, `structure`; `size`, `overlap` in tokens; `tokenizer`: `cl100k_base`, `approx` |
 | `embedder` | `provider`: `openai`, `sentence-transformers`, `fake`; `model` |
 | `vector_store.name` | `pgvector`, `qdrant` |
-| `retriever` | `mode`: `vector`; `top_k` |
+| `query.mode` | `none`, `rewrite`, `hyde` |
+| `retriever` | `mode`: `vector`, `keyword`, `hybrid`; `top_k`; `alpha` (1.0 = vector only); `candidate_pool` |
+| `reranker` (optional) | `provider`: `sentence-transformers`, `cohere`, `fake`; `model`; `top_n` |
 | `generator` | `provider`: `openai`, `anthropic`, `fake`; `model`, `prompt_id`, `max_tokens`, `temperature` |
 
 The tokenizer is part of the config hash. `cl100k_base` needs tiktoken to
@@ -132,7 +142,9 @@ src/omni_rag/
   api/                 FastAPI routes
   ingest.py, jobs.py   idempotent ingestion steps and the job table
   worker/              arq worker and enqueue
-  parsers/ chunkers/ embedders/ vectorstores/ retrieval/ generation/
+  parsers/ chunkers/ embedders/ vectorstores/ retrieval/ rerank/ generation/
+  query_transform.py   query rewrite and HyDE
+  evalsets/            passage sampling, question generation, evidence checks
   pipeline.py          answer()
   tracing.py           spans, optional Langfuse export
 ```
