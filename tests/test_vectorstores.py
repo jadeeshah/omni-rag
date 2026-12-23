@@ -497,3 +497,124 @@ async def test_unreachable_qdrant_raises_a_typed_error_from_every_method(monkeyp
             assert "127.0.0.1" not in str(err.value), method
     finally:
         qdrant_module.reset_clients()
+
+
+# --- what a Qdrant failure means -----------------------------------------------
+
+
+class StatusServer:
+    """A local HTTP server that answers every request with one status code."""
+
+    def __init__(self, status: int) -> None:
+        self.status, self.requests, self.server = status, 0, None
+
+    async def _handle(self, reader, writer) -> None:
+        try:
+            while (await reader.readline()).strip():  # request line and headers
+                pass
+        finally:
+            self.requests += 1
+            body = b'{"status": {"error": "secret upstream detail"}}'
+            writer.write(
+                f"HTTP/1.1 {self.status} X\r\ncontent-type: application/json\r\n"
+                f"content-length: {len(body)}\r\nconnection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+            writer.close()
+
+    async def __aenter__(self) -> str:
+        import asyncio
+
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    async def __aexit__(self, *exc) -> None:
+        self.server.close()
+        await self.server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    ("status", "error_name"),
+    [
+        (500, "VectorStoreUnavailable"),
+        (503, "VectorStoreUnavailable"),
+        (429, "VectorStoreUnavailable"),
+        (401, "VectorStoreMisconfigured"),
+        (403, "VectorStoreMisconfigured"),
+        (400, "VectorStoreRequestError"),
+        (422, "VectorStoreRequestError"),
+    ],
+)
+async def test_qdrant_http_errors_are_classified_by_what_a_retry_could_cure(
+    monkeypatch, status, error_name
+):
+    """Only an outage says "try again". Refused credentials are a configuration
+    problem; any other 4xx is a bad request from this code."""
+    import omni_rag.vectorstores as vs
+
+    settings = get_settings()
+    async with StatusServer(status) as url:
+        monkeypatch.setattr(settings, "qdrant_url", url)
+        monkeypatch.setattr(settings, "qdrant_location", None)
+        qdrant_module.reset_clients()
+        try:
+            store = qdrant_module.QdrantStore(settings)
+            with pytest.raises(Exception) as err:  # noqa: PT011 - the exact type is asserted below
+                await search(store, uuid4(), "fake:fake-status", QUERY)
+        finally:
+            qdrant_module.reset_clients()
+    assert type(err.value).__name__ == error_name
+    assert isinstance(err.value, getattr(vs, error_name))
+    # Unavailable must not be confused with the other two (and the reverse).
+    assert isinstance(err.value, vs.VectorStoreUnavailable) == (status >= 500 or status == 429)
+    assert isinstance(err.value, vs.VectorStoreNotConfigured) == (status in (401, 403))
+    assert "secret upstream detail" not in str(err.value) and "127.0.0.1" not in str(err.value)
+
+
+def test_qdrant_guard_lets_programming_errors_through():
+    for exc in (ValueError("dimension mismatch"), RuntimeError("foreign point"), KeyError("x")):
+        assert qdrant_module._translate("search", exc) is None
+
+
+@pytest.mark.parametrize(("setting", "passed"), [(0.5, 1), (1.9, 2), (10, 10), (0.01, 1)])
+def test_qdrant_timeout_is_rounded_up_never_down_to_zero(monkeypatch, setting, passed):
+    import qdrant_client
+
+    seen = {}
+
+    class Recorder:
+        def __init__(self, **kwargs) -> None:
+            seen.update(kwargs)
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "qdrant_url", "http://qdrant.invalid:6333")
+    monkeypatch.setattr(settings, "qdrant_location", None)
+    monkeypatch.setattr(settings, "qdrant_timeout_seconds", setting)
+    monkeypatch.setattr(qdrant_client, "AsyncQdrantClient", Recorder)
+    qdrant_module.reset_clients()
+    try:
+        qdrant_module.QdrantStore(settings)
+    finally:
+        qdrant_module.reset_clients()
+    assert seen["timeout"] == passed
+
+
+@pytest.mark.parametrize("url", ["http://[::bad", "not a url", "http://exa mple.com:99999"])
+def test_a_malformed_qdrant_url_is_a_typed_configuration_error(monkeypatch, url):
+    from omni_rag.vectorstores import VectorStoreMisconfigured, VectorStoreNotConfigured
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "qdrant_url", url)
+    monkeypatch.setattr(settings, "qdrant_location", None)
+    qdrant_module.reset_clients()
+    try:
+        with pytest.raises(VectorStoreMisconfigured) as err:
+            qdrant_module.QdrantStore(settings)
+        # Nothing half-built is cached: the next attempt fails the same way.
+        with pytest.raises(VectorStoreNotConfigured):
+            qdrant_module.QdrantStore(settings)
+    finally:
+        qdrant_module.reset_clients()
+    assert err.value.provider == "qdrant" and url not in str(err.value)

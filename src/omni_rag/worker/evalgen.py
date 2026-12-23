@@ -10,7 +10,12 @@ import asyncpg
 from arq import Retry
 
 from omni_rag.db import workspace_tx
-from omni_rag.evalsets.generate import GENERATE_JOB_KIND, EvalSetFrozen, run_generation
+from omni_rag.evalsets.generate import (
+    GENERATE_JOB_KIND,
+    EvalSetFrozen,
+    NothingToGenerate,
+    run_generation,
+)
 from omni_rag.generation.errors import ProviderNotConfigured
 from omni_rag.jobs import fail_job, insert_job, mark_failed_attempt, start_attempt
 
@@ -72,6 +77,17 @@ async def generate_eval_cases_task(ctx: dict[str, Any], job_id: str, workspace_i
     try:
         # Tests inject a writer; production resolves it from the job's generator.
         result = await run_generation(pool, storage, ws, job, writer=ctx.get("eval_writer"))
+    except NothingToGenerate as exc:
+        # Not a success: no case can come of it. The result says why, and a
+        # retry would find the same corpus.
+        async with workspace_tx(pool, ws) as conn:
+            await conn.execute(
+                "update jobs set payload = jsonb_set(payload, '{result}', $2::jsonb) where id = $1",
+                job,
+                json.dumps(exc.result.to_json()),
+            )
+        await fail_job(pool, ws, job, f"nothing to generate: {exc}")
+        return "failed"
     except (EvalSetFrozen, ProviderNotConfigured, LookupError) as exc:
         # Retrying cannot help: fail for good, keeping whatever was already written.
         await fail_job(pool, ws, job, f"{type(exc).__name__}: {exc}")
@@ -82,9 +98,10 @@ async def generate_eval_cases_task(ctx: dict[str, Any], job_id: str, workspace_i
             raise Retry(defer=_backoff_seconds(attempt)) from exc
         return "failed"
     except BaseException:
-        # Timed out or shutting down. Nothing re-queues this kind of job, so it is
-        # failed outright rather than left `queued`; finished passages are kept and
-        # a new generate request does not repeat them.
+        # Timed out or shutting down. It is failed outright rather than left
+        # `queued`, which would block new requests for the set until the sweeper
+        # noticed; finished passages are kept and a new generate request does
+        # not repeat them.
         await asyncio.shield(
             fail_job(pool, ws, job, "cancelled: job timed out or worker shut down")
         )

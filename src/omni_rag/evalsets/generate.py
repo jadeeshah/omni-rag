@@ -11,7 +11,8 @@ import json
 import logging
 import re
 import secrets
-from collections.abc import Callable
+import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from omni_rag.evalsets.sampling import Passage, passage_at, sample_passages
 from omni_rag.generation.errors import ProviderNotConfigured
 from omni_rag.registry import IndexStages
 from omni_rag.settings import get_settings
+from omni_rag.textcheck import has_visible_text, strip_unstorable
 from omni_rag.types import LLM, LLMResult, ParsedDoc, Storage
 
 logger = logging.getLogger(__name__)
@@ -37,13 +39,17 @@ MAX_QUESTION_CHARS = 1000
 MAX_ANSWER_CHARS = 4000
 
 # Overlap = share of the question's content terms that also occur in the
-# passage: |Q ∩ P| / |Q|. Terms are Unicode words (casefolded) of 3+ characters
-# that are not English stopwords. Chinese and Japanese are written without
-# spaces, so a run of CJK characters is not one word: it contributes its
-# character bigrams instead (a lone character counts as itself). Names and
-# technical terms are legitimately shared, so the bar is high: above it the
-# question mostly restates the passage and a keyword search would find the
-# answer by wording alone.
+# passage: |Q ∩ P| / |Q|. Both texts are NFC-normalised and casefolded first,
+# so composed and decomposed spellings of the same word compare equal. A word
+# is a run of letters, digits and the combining marks that belong to them
+# (Devanagari vowel signs, Thai tone marks, a decomposed accent), so it never
+# breaks in the middle of a syllable. Terms are words of 3+ characters that are
+# not English stopwords. Scripts written without spaces between words (Chinese,
+# Japanese, Thai, Lao, Khmer, Myanmar) have no word to count: a run in one of
+# them contributes its character bigrams instead (a lone character counts as
+# itself). Names and technical terms are legitimately shared, so the bar is
+# high: above it the question mostly restates the passage and a keyword search
+# would find the answer by wording alone.
 OVERLAP_THRESHOLD = 0.7
 
 _STOPWORDS = frozenset(
@@ -52,21 +58,48 @@ _STOPWORDS = frozenset(
     " there than then them they these those such any all each per about over under after before"
     " between during been being our your his her you one two also only more most some other".split()
 )
-_WORD = re.compile(r"\w+")
-_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
-_SCRIPT_RUN = re.compile(f"[{_CJK}]+|[^{_CJK}]+")
-_IS_CJK = re.compile(f"[{_CJK}]")
+_SPACELESS = (
+    "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # kana, CJK ideographs
+    "\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u1780-\u17ff"  # Thai, Lao, Myanmar, Khmer
+)
+_SCRIPT_RUN = re.compile(f"[{_SPACELESS}]+|[^{_SPACELESS}]+")
+_IS_SPACELESS = re.compile(f"[{_SPACELESS}]")
 
 
 class EvalSetFrozen(RuntimeError):
     pass
 
 
+class NothingToGenerate(RuntimeError):
+    """The job found no passage to write questions about. Carries the result so
+    the reason is stored on the job."""
+
+    def __init__(self, result: "GenerationResult") -> None:
+        super().__init__(result.no_passages_reason or "no passages to generate from")
+        self.result = result
+
+
+def _words(text: str) -> list[str]:
+    """Runs of letters, digits and their combining marks, NFC-normalised and casefolded."""
+    text = unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+    words: list[str] = []
+    current: list[str] = []
+    for ch in text:
+        if ch.isalnum() or unicodedata.category(ch)[0] == "M":
+            current.append(ch)
+        elif current:
+            words.append("".join(current))
+            current = []
+    if current:
+        words.append("".join(current))
+    return words
+
+
 def content_words(text: str) -> set[str]:
     terms: set[str] = set()
-    for word in _WORD.findall(text.casefold()):
+    for word in _words(text):
         for run in _SCRIPT_RUN.findall(word):
-            if _IS_CJK.match(run):
+            if _IS_SPACELESS.match(run):
                 terms.update(run[i : i + 2] for i in range(max(len(run) - 1, 1)))
             elif len(run) >= 3 and run not in _STOPWORDS:
                 terms.add(run)
@@ -84,7 +117,7 @@ def normalise_question(question: str) -> str:
     """Key for spotting the same question twice: words only, any script, casefolded.
     A question with no word characters keeps its own text as the key, so an empty
     key can never make two different questions look alike."""
-    return " ".join(_WORD.findall(question.casefold())) or " ".join(question.casefold().split())
+    return " ".join(_words(question)) or " ".join(question.casefold().split())
 
 
 # --- prompt ----------------------------------------------------------------
@@ -170,8 +203,11 @@ def parse_items(raw: str, limit: int) -> list[tuple[str, str]] | None:
         question, answer = item.get("question"), item.get("reference_answer")
         if not isinstance(question, str) or not isinstance(answer, str):
             continue
-        question, answer = " ".join(question.split()), answer.strip()
-        if question and answer:
+        # A NUL or a lone surrogate cannot be stored; drop the character, and
+        # the item too if nothing readable is left.
+        question = " ".join(strip_unstorable(question).split())
+        answer = strip_unstorable(answer).strip()
+        if has_visible_text(question) and has_visible_text(answer):
             out.append((question[:MAX_QUESTION_CHARS], answer[:MAX_ANSWER_CHARS]))
         if len(out) >= limit:
             break
@@ -256,9 +292,13 @@ class PassageDraft:
 class UnparseableReply(ValueError):
     """The model replied, and was paid for, but the reply could not be used."""
 
-    def __init__(self, draft: PassageDraft) -> None:
-        super().__init__("model reply held no JSON list of questions")
+    def __init__(self, draft: PassageDraft, why: str = "held no JSON list of questions") -> None:
+        super().__init__(f"model reply {why}")
         self.draft = draft
+
+
+async def _never_stop() -> bool:
+    return False
 
 
 async def draft_cases(
@@ -267,7 +307,7 @@ async def draft_cases(
     k: int,
     temperature: float,
     *,
-    should_stop: Callable[[], bool] = lambda: False,
+    should_stop: Callable[[], Awaitable[bool]] = _never_stop,
 ) -> PassageDraft:
     """Ask for up to `k` questions; ask once more, more firmly, if any restates the passage.
 
@@ -292,15 +332,23 @@ async def draft_cases(
         draft.calls += 1
         draft.tokens += result.input_tokens + result.output_tokens
         draft.cost_usd += result.cost_usd
-        parsed = parse_items(result.text, k)
+        # From here on the call is paid for: whatever goes wrong with the reply,
+        # the draft (and so its cost) must reach the caller.
+        try:
+            parsed = parse_items(result.text, k)
+            needs_retry = parsed is not None and any(
+                lexical_overlap(q, passage_text) > OVERLAP_THRESHOLD for q, _ in parsed
+            )
+        except Exception as exc:
+            if items is None:
+                raise UnparseableReply(draft, f"could not be read ({type(exc).__name__})") from exc
+            break
         if parsed is None:
             if items is None:
                 raise UnparseableReply(draft)
             break  # keep the first, parseable reply
         items = parsed
-        if all(lexical_overlap(q, passage_text) <= OVERLAP_THRESHOLD for q, _ in items):
-            break
-        if should_stop():
+        if not needs_retry or await should_stop():
             break
     for question, answer in items or []:
         overlap = lexical_overlap(question, passage_text)
@@ -322,9 +370,46 @@ class GenerationResult:
     duplicates_dropped: int = 0
     passages_failed: list[dict[str, str]] = field(default_factory=list)
     documents_skipped: list[dict[str, str]] = field(default_factory=list)
+    # Set when the job planned nothing: says why, in words a user can act on.
+    no_passages_reason: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return dict(self.__dict__)
+
+
+# Errors that say "this text cannot be stored", as opposed to "the database or
+# the eval set is gone". The first fail one passage; the second stop the job.
+_PASSAGE_DATA_ERRORS = (asyncpg.DataError, UnicodeError)
+
+
+def _failure(passage: Passage, error: str) -> dict[str, str]:
+    out = {
+        "passage_key": passage.key,
+        "document_id": str(passage.document_id),
+        "error": error,
+    }
+    if passage.page is not None:
+        out["page"] = str(passage.page)
+    return out
+
+
+def _why_nothing(
+    docs: dict[UUID, ParsedDoc],
+    result: GenerationResult,
+    used: frozenset[str],
+    seed: int,
+    target_words: int,
+) -> str:
+    if not docs:
+        if result.documents_skipped:
+            return f"none of the {len(result.documents_skipped)} document(s) could be parsed"
+        return "the workspace has no documents"
+    if used and sample_passages(docs, 1, seed=seed, target_words=target_words):
+        return "every usable passage already has questions in this eval set"
+    return (
+        f"no usable passage was found in {len(docs)} document(s): the text is too short"
+        " or is mostly numbers, punctuation or a table of contents"
+    )
 
 
 async def _load_parsed_docs(
@@ -416,13 +501,13 @@ async def run_generation(
             for r in existing
             if r["passage_key"] and r["parser_hash"] == parser_hash
         )
+        target_words = int(payload["passage_words"])
         sampled = sample_passages(
-            docs,
-            int(payload["n_passages"]),
-            seed=seed,
-            target_words=int(payload["passage_words"]),
-            exclude=used,
+            docs, int(payload["n_passages"]), seed=seed, target_words=target_words, exclude=used
         )
+        if not sampled:
+            result.no_passages_reason = _why_nothing(docs, result, used, seed, target_words)
+            raise NothingToGenerate(result)
         plan = [[str(p.document_id), p.char_start, p.char_end] for p in sampled]
         async with workspace_tx(pool, workspace_id) as conn:
             await conn.execute(
@@ -445,12 +530,34 @@ async def run_generation(
                 raise ValueError("document is no longer available")
             passages.append(passage_at(document_id, doc, int(start), int(end)))
         except ValueError as exc:
-            result.passages_failed.append({"passage_key": key, "error": str(exc)})
+            result.passages_failed.append(
+                {"passage_key": key, "document_id": str(document_id), "error": str(exc)}
+            )
 
     semaphore = asyncio.Semaphore(CONCURRENCY)
     # The first error that makes going on pointless (provider unusable, set
-    # frozen, a write failing). Once set, no task starts another model call.
+    # frozen or deleted, the database failing). Once set, no task starts
+    # another model call.
     fatal: list[BaseException] = []
+
+    async def stopping() -> bool:
+        """True once the job must stop. Asked before every model call, so a set
+        frozen (or deleted) mid-run stops the spending at the next call."""
+        if fatal:
+            return True
+        try:
+            async with workspace_tx(pool, workspace_id) as conn:
+                frozen = await conn.fetchval(
+                    "select frozen_at is not null from eval_sets where id = $1", eval_set_id
+                )
+        except Exception as exc:  # the database is failing: nothing can be stored
+            fatal.append(exc)
+            return True
+        if frozen is None:
+            fatal.append(LookupError(f"eval set {eval_set_id} no longer exists"))
+        elif frozen:
+            fatal.append(EvalSetFrozen(f"eval set {eval_set_id} is frozen"))
+        return bool(fatal)
 
     async def log_paid(draft: PassageDraft, passage: Passage) -> None:
         """Record spend for a passage whose cases were not stored."""
@@ -464,22 +571,22 @@ async def run_generation(
 
     async def one(passage: Passage) -> None:
         async with semaphore:
-            if fatal:
+            if await stopping():
                 return
             try:
                 draft = await draft_cases(
-                    writer, passage.text, k, generator.temperature, should_stop=lambda: bool(fatal)
+                    writer, passage.text, k, generator.temperature, should_stop=stopping
                 )
             except ProviderNotConfigured as exc:
                 fatal.append(exc)
                 return
             except Exception as exc:
                 logger.warning("eval generation: passage %s failed: %r", passage.key, exc)
-                result.passages_failed.append(
-                    {"passage_key": passage.key, "error": type(exc).__name__}
-                )
+                result.passages_failed.append(_failure(passage, type(exc).__name__))
                 if isinstance(exc, UnparseableReply):  # the call was still paid for
                     await log_paid(exc.draft, passage)
+                # A set frozen while this call was failing must still stop the job.
+                await stopping()
                 return
             if fatal:
                 # The job is stopping (for example the set was frozen while this
@@ -510,6 +617,18 @@ async def run_generation(
                     seed=seed,
                     model=writer.model,
                 )
+            except _PASSAGE_DATA_ERRORS as exc:
+                # This passage's text cannot be stored; the others still can.
+                # The store rolled back, so its questions are free again and its
+                # usage row is logged apart.
+                logger.warning("eval generation: passage %s not stored: %r", passage.key, exc)
+                for case in fresh:
+                    seen_questions.discard(normalise_question(case.question))
+                result.passages_failed.append(
+                    _failure(passage, f"{type(exc).__name__}: generated text could not be stored")
+                )
+                await log_paid(draft, passage)
+                return
             except Exception as exc:
                 # Set before the semaphore is released, so no waiting task starts
                 # a call. The store rolled back, usage row included: log it apart.
@@ -573,9 +692,12 @@ async def _store_passage(
         )
         if already:
             return None
-        if await conn.fetchval(
+        frozen = await conn.fetchval(
             "select frozen_at is not null from eval_sets where id = $1 for share", eval_set_id
-        ):
+        )
+        if frozen is None:
+            raise LookupError(f"eval set {eval_set_id} no longer exists")
+        if frozen:
             raise EvalSetFrozen(f"eval set {eval_set_id} is frozen")
         for case in cases:
             metadata = {

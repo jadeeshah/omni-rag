@@ -24,6 +24,7 @@ from omni_rag.evalsets.generate import (
     CONCURRENCY,
     OVERLAP_THRESHOLD,
     EvalSetFrozen,
+    NothingToGenerate,
     StubWriter,
     build_prompts,
     content_words,
@@ -699,31 +700,328 @@ async def test_a_failing_write_stops_the_job_and_still_records_the_paid_call(
     assert len(await cases_of(pool, workspace.id, set_id)) >= 2
 
 
-async def test_sweeper_fails_a_generation_job_that_never_reached_a_worker(pool, workspace):
+class RecordingQueue:
+    def __init__(self, fail: bool = False) -> None:
+        self.jobs: list[tuple[tuple, str]] = []
+        self.fail = fail
+
+    async def enqueue_job(self, name: str, *args: str, _job_id: str) -> None:
+        if self.fail:
+            raise ConnectionError("queue is down")
+        assert name == "generate_eval_cases_task"
+        self.jobs.append((args, _job_id))
+
+
+async def _age_generation_job(pool, ws_id, job_id, interval: str) -> None:
+    """Make the job look untouched for `interval`: created then, and last swept then."""
+    async with workspace_tx(pool, ws_id) as conn:
+        await conn.execute(
+            f"update jobs set created_at = now() - interval '{interval}', payload = case"
+            " when payload ? 'swept_at' then jsonb_set(payload, '{swept_at}',"
+            f"  to_jsonb((now() - interval '{interval}')::text)) else payload end where id = $1",
+            job_id,
+        )
+
+
+async def test_sweeper_requeues_a_lost_generation_job_and_a_worker_then_runs_it(pool, workspace):
     from datetime import timedelta
+
+    import asyncpg
 
     from omni_rag.worker.sweeper import GENERATION_QUEUED_STALE_AFTER, sweep_workspace
 
-    assert GENERATION_QUEUED_STALE_AFTER >= timedelta(minutes=30)  # well past the 300 s backoff
+    # Past the task's 300 s retry backoff, yet short: the set is blocked meanwhile.
+    assert timedelta(seconds=300) < GENERATION_QUEUED_STALE_AFTER <= timedelta(minutes=15)
+    await add_document(pool, workspace.id, markdown_doc("Alpha"))
     set_id = await add_eval_set(pool, workspace.id)
-    lost = await add_generate_job(pool, workspace.id, set_id)
+    lost = await add_generate_job(pool, workspace.id, set_id, n_passages=2)
     other_set = await add_eval_set(pool, workspace.id, "other")
     fresh = await add_generate_job(pool, workspace.id, other_set)
-    async with workspace_tx(pool, workspace.id) as conn:
-        await conn.execute(
-            "update jobs set created_at = now() - interval '3 days' where id = $1", lost
-        )
+    queue = RecordingQueue()
 
-    class NoQueue:
-        async def enqueue_job(self, *a, **k):
-            raise AssertionError("generation jobs are not re-enqueued")
+    # Too young to be called lost.
+    assert await sweep_workspace(pool, queue, workspace.id) == {"requeued": 0, "failed": 0}
+    await _age_generation_job(pool, workspace.id, lost, "11 minutes")
+    assert await sweep_workspace(pool, queue, workspace.id) == {"requeued": 1, "failed": 0}
+    assert queue.jobs == [((str(lost), str(workspace.id)), f"{lost}:sweep1")]
+    job = await get_job(pool, workspace.id, lost)
+    assert job["status"] == "queued" and job["payload"]["sweeps"] == 1
+    assert (await get_job(pool, workspace.id, fresh))["status"] == "queued"
+    # Just swept: the next sweep leaves it alone, and the set still has its one active job.
+    assert await sweep_workspace(pool, queue, workspace.id) == {"requeued": 0, "failed": 0}
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await add_generate_job(pool, workspace.id, set_id)
 
-    assert await sweep_workspace(pool, NoQueue(), workspace.id) == {"requeued": 0, "failed": 1}
+    # The re-queued delivery runs the job; a second delivery of it does nothing.
+    ctx = {"pool": pool, "storage": MemStorage(), "eval_writer": ScriptedWriter(unique_reply)}
+    assert await generate_eval_cases_task(ctx, *queue.jobs[0][0]) == "succeeded"
+    assert await generate_eval_cases_task(ctx, *queue.jobs[0][0]) == "skipped"
+    assert len(await cases_of(pool, workspace.id, set_id)) == 2
+    await add_generate_job(pool, workspace.id, set_id)  # the set is free again
+
+
+async def test_sweeper_gives_up_on_a_generation_job_no_worker_ever_takes(pool, workspace):
+    from omni_rag.worker.sweeper import GENERATION_MAX_SWEEPS, sweep_workspace
+
+    set_id = await add_eval_set(pool, workspace.id)
+    lost = await add_generate_job(pool, workspace.id, set_id)
+    queue = RecordingQueue()
+    for sweep in range(1, GENERATION_MAX_SWEEPS + 1):
+        await _age_generation_job(pool, workspace.id, lost, "11 minutes")
+        # A queue that is down still counts as a try, so the set is not blocked for ever.
+        queue.fail = sweep == 2
+        expected = {"requeued": 0 if queue.fail else 1, "failed": 0}
+        assert await sweep_workspace(pool, queue, workspace.id) == expected
+    assert [queue_id for _, queue_id in queue.jobs] == [f"{lost}:sweep1", f"{lost}:sweep3"]
+
+    await _age_generation_job(pool, workspace.id, lost, "11 minutes")
+    assert await sweep_workspace(pool, queue, workspace.id) == {"requeued": 0, "failed": 1}
     job = await get_job(pool, workspace.id, lost)
     assert job["status"] == "failed" and "never picked up" in job["error"]
-    assert (await get_job(pool, workspace.id, fresh))["status"] == "queued"
-    # The set is free again for a new request.
-    await add_generate_job(pool, workspace.id, set_id)
+    await add_generate_job(pool, workspace.id, set_id)  # the set is free again
+
+
+# --- stopping, per-passage failures, and spend ---------------------------------
+
+
+class FreezeThenGarbageWriter:
+    """Freezes the set during call `freeze_on`; every reply from then on is `after`
+    (unparseable text, or an exception)."""
+
+    model = "scripted"
+
+    def __init__(self, pool, ws_id, set_id, freeze_on: int, after) -> None:
+        self.pool, self.ws_id, self.set_id = pool, ws_id, set_id
+        self.freeze_on, self.after, self.calls = freeze_on, after, 0
+
+    async def complete(self, system: str, user: str, *, max_tokens: int, temperature: float):
+        from omni_rag.types import LLMResult
+
+        self.calls += 1
+        n = self.calls
+        await asyncio.sleep(0.01)
+        if n == self.freeze_on:
+            async with workspace_tx(self.pool, self.ws_id) as conn:
+                await conn.execute(
+                    "update eval_sets set frozen_at = now() where id = $1", self.set_id
+                )
+        if n >= self.freeze_on:
+            if isinstance(self.after, Exception):
+                raise self.after
+            text = self.after
+        else:
+            text = items_json((f"Query number {n} regarding scheduling arrangements?", "A."))
+        return LLMResult(text=text, input_tokens=10, output_tokens=5, cost_usd=0.001)
+
+
+@pytest.mark.parametrize("after", ["sorry, no JSON here", ProviderError("upstream 500")])
+async def test_freeze_followed_by_failing_replies_still_stops_the_job_as_failed(
+    pool, workspace, after
+):
+    """A freeze used to be noticed only when a case was stored, so replies that
+    never got that far let the job run on and end `succeeded` on a frozen set."""
+    set_id, job_id = await _thirty_passage_job(pool, workspace)
+    writer = FreezeThenGarbageWriter(pool, workspace.id, set_id, freeze_on=4, after=after)
+    ctx = {"pool": pool, "storage": MemStorage(), "eval_writer": writer}
+
+    assert await generate_eval_cases_task(ctx, str(job_id), str(workspace.id)) == "failed"
+
+    job = await get_job(pool, workspace.id, job_id)
+    assert (job["status"], job["attempts"]) == ("failed", 1) and "frozen" in job["error"]
+    # Only calls already in flight when the set froze are made after it.
+    assert writer.calls <= 4 + CONCURRENCY
+    assert len(await cases_of(pool, workspace.id, set_id)) <= 3
+
+
+async def test_a_deleted_set_stops_the_job_before_the_next_model_call(pool, workspace):
+    set_id, job_id = await _thirty_passage_job(pool, workspace)
+
+    def reply(passage, n, system):
+        return items_json((f"Query number {n} regarding scheduling arrangements?", "A."))
+
+    writer = ScriptedWriter(reply)
+    real_complete = writer.complete
+
+    async def complete(system, user, **kwargs):
+        if len(writer.calls) == 2:
+            async with workspace_tx(pool, workspace.id) as conn:
+                await conn.execute("delete from eval_sets where id = $1", set_id)
+        return await real_complete(system, user, **kwargs)
+
+    writer.complete = complete
+    with pytest.raises(LookupError):
+        await run_generation(pool, MemStorage(), workspace.id, job_id, writer=writer)
+    assert len(writer.calls) <= 3 + CONCURRENCY
+
+
+def test_parse_items_strips_characters_that_cannot_be_stored():
+    raw = json.dumps(
+        {
+            "items": [
+                {"question": "Why\x00 now?", "reference_answer": "Be\ud800cause."},
+                {"question": "\x00\u200b", "reference_answer": "Nothing readable to ask."},
+                {"question": "Readable?", "reference_answer": "\x00"},
+            ]
+        }
+    )
+    assert parse_items(raw, 5) == [("Why now?", "Because.")]
+    # Items were sent but none survives: unusable, not "nothing to ask".
+    assert (
+        parse_items(json.dumps({"items": [{"question": "\x00", "reference_answer": "x"}]}), 2)
+        is None
+    )
+
+
+async def test_model_text_with_a_nul_is_cleaned_and_stored(pool, workspace):
+    await add_document(pool, workspace.id, markdown_doc("Alpha"))
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=2)
+
+    def reply(passage, n, system):
+        return json.dumps(
+            {
+                "items": [
+                    {
+                        "question": f"Query {n}\x00 about schedul\ud83ding arrangements?",
+                        "reference_answer": "An\x00 answer.",
+                    }
+                ]
+            }
+        )
+
+    result = await run_generation(
+        pool, MemStorage(), workspace.id, job_id, writer=ScriptedWriter(reply)
+    )
+    assert result.cases_written == 2 and result.passages_failed == []
+    for case in await cases_of(pool, workspace.id, set_id):
+        assert "\x00" not in case["question"] and case["reference_answer"] == "An answer."
+
+
+async def test_text_that_cannot_be_stored_fails_that_passage_only(pool, workspace, monkeypatch):
+    """One poison passage used to stop the whole job, attempt after attempt."""
+    from omni_rag.evalsets import generate
+
+    set_id, job_id = await _thirty_passage_job(pool, workspace)
+    real_parse = generate.parse_items
+    calls = 0
+
+    def unsanitised(raw, limit):  # as if a NUL slipped past the cleaning
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            return [("Poison\x00 question about arrangements?", "A.")]
+        return real_parse(raw, limit)
+
+    monkeypatch.setattr(generate, "parse_items", unsanitised)
+    writer = ScriptedWriter(unique_reply)
+    ctx = {"pool": pool, "storage": MemStorage(), "eval_writer": writer}
+
+    assert await generate_eval_cases_task(ctx, str(job_id), str(workspace.id)) == "succeeded"
+
+    job = await get_job(pool, workspace.id, job_id)
+    result = job["payload"]["result"]
+    assert (job["status"], job["attempts"]) == ("succeeded", 1)
+    assert len(writer.calls) == 30 and result["cases_written"] == 29
+    (failed,) = result["passages_failed"]
+    assert failed["passage_key"] in {":".join(map(str, p)) for p in job["payload"]["plan"]}
+    assert failed["document_id"] == failed["passage_key"].split(":")[0]
+    assert "could not be stored" in failed["error"] and failed["page"] == "1"
+    # The poison passage's call was paid for and is on record like the others.
+    assert len(await usage_rows(pool, workspace.id)) == 30
+
+
+async def test_spend_is_recorded_when_reading_the_reply_blows_up(pool, workspace, monkeypatch):
+    from omni_rag.evalsets import generate
+
+    await add_document(pool, workspace.id, markdown_doc("Alpha"))
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=3)
+    real_parse = generate.parse_items
+    calls = 0
+
+    def exploding(raw, limit):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_parse(raw, limit)
+
+    monkeypatch.setattr(generate, "parse_items", exploding)
+    writer = ScriptedWriter(unique_reply)
+    result = await run_generation(pool, MemStorage(), workspace.id, job_id, writer=writer)
+
+    assert len(writer.calls) == 3 and result.cases_written == 2
+    assert [f["error"] for f in result.passages_failed] == ["UnparseableReply"]
+    assert len(await usage_rows(pool, workspace.id)) == 3
+
+
+# --- nothing to generate -------------------------------------------------------
+
+
+async def test_short_sections_are_used_whole_instead_of_yielding_nothing(pool, workspace):
+    """Two sections of about twenty words each, asked for 40-word passages: the
+    live run this came from planned nothing and still said `succeeded`."""
+    text = (
+        "# Ops\n\n## Backups\n\nDatabase backups run every night at two in the morning and are"
+        " kept for thirty five days in a second region.\n\n## Deploys\n\nDeploys are frozen from"
+        " Friday noon until Monday morning. The rollback command is documented under error code"
+        " ZX-4417 in the runbook.\n"
+    )
+    await add_document(pool, workspace.id, text.encode(), "ops.md")
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=4, passage_words=40)
+
+    result = await run_generation(
+        pool, MemStorage(), workspace.id, job_id, writer=ScriptedWriter(unique_reply)
+    )
+
+    assert (result.planned, result.cases_written, result.no_passages_reason) == (2, 2, None)
+    passages = sorted(c["gold"][0]["passage"] for c in await cases_of(pool, workspace.id, set_id))
+    assert passages[0].startswith("Database backups run") and passages[0].endswith("region.")
+    assert passages[1].startswith("Deploys are frozen") and passages[1].endswith("runbook.")
+
+
+@pytest.mark.parametrize(
+    ("documents", "reason"),
+    [
+        ([], "no documents"),
+        (
+            [b"# Title\n\n## A\n\nToo short.\n\n## B\n\n1 2 3 4 5 6 7 8 9 10 11 12\n"],
+            "no usable passage",
+        ),
+    ],
+)
+async def test_a_job_that_plans_nothing_fails_and_says_why(pool, workspace, documents, reason):
+    for i, data in enumerate(documents):
+        await add_document(pool, workspace.id, data, f"d{i}.md")
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id)
+    writer = ScriptedWriter(unique_reply)
+    ctx = {"pool": pool, "storage": MemStorage(), "eval_writer": writer}
+
+    assert await generate_eval_cases_task(ctx, str(job_id), str(workspace.id)) == "failed"
+
+    job = await get_job(pool, workspace.id, job_id)
+    assert (job["status"], job["attempts"]) == ("failed", 1)  # a retry would find the same corpus
+    assert job["error"].startswith("nothing to generate") and reason in job["error"]
+    assert job["payload"]["result"]["planned"] == 0
+    assert reason in job["payload"]["result"]["no_passages_reason"]
+    assert writer.calls == []
+
+
+async def test_a_job_with_every_passage_already_covered_says_so(pool, workspace):
+    await add_document(pool, workspace.id, markdown_doc("Alpha", repeat=1))
+    set_id = await add_eval_set(pool, workspace.id)
+    first = await add_generate_job(pool, workspace.id, set_id, n_passages=50)
+    writer = ScriptedWriter(unique_reply)
+    done = await run_generation(pool, MemStorage(), workspace.id, first, writer=writer)
+    assert done.cases_written == done.planned >= 3
+    await finish_job(pool, workspace.id, first)
+
+    again = await add_generate_job(pool, workspace.id, set_id, n_passages=50)
+    with pytest.raises(NothingToGenerate, match="already has questions"):
+        await run_generation(pool, MemStorage(), workspace.id, again, writer=writer)
+    assert len(writer.calls) == done.planned
 
 
 async def test_sampled_passages_are_the_same_whatever_chunks_exist(pool, workspace):
@@ -774,3 +1072,54 @@ async def test_sampled_passages_are_the_same_whatever_chunks_exist(pool, workspa
 
     after = await plan_for("after")
     assert len(before[0]) == 6 and after == before
+
+
+# --- overlap across scripts ----------------------------------------------------
+
+HINDI = (
+    "डेटाबेस का बैकअप हर रात दो बजे संचालन दल द्वारा लिया जाता है और दूसरे क्षेत्र में सुरक्षित रखा जाता है।",
+    "डेटाबेस का बैकअप हर रात कितने बजे संचालन दल द्वारा लिया जाता है?",
+    "आंकड़ों की प्रतिलिपि प्रतिदिन कब बनाई जाती है?",
+)
+THAI = (
+    "ฐานข้อมูลจะถูกสำรองทุกคืนเวลาตีสองโดยทีมปฏิบัติการ และสำเนาจะถูกเก็บไว้ในภูมิภาคที่สอง",
+    "ฐานข้อมูลจะถูกสำรองทุกคืนเวลาใดโดยทีมปฏิบัติการ",
+    "ใครเป็นผู้รับผิดชอบการกู้คืนระบบเมื่อเกิดเหตุขัดข้อง",
+)
+FRENCH = (
+    "Les sauvegardes de la base de données sont réalisées chaque nuit à deux heures par"
+    " l'équipe d'exploitation, puis copiées vers une région éloignée.",
+    "Les sauvegardes de la base de données sont réalisées à quelle fréquence par l'équipe"
+    " d'exploitation ?",
+    "Quand copie-t-on le système d'information vers un autre site ?",
+)
+
+
+@pytest.mark.parametrize("sample", [HINDI, THAI, FRENCH], ids=["hindi", "thai", "french"])
+def test_near_verbatim_questions_are_caught_in_scripts_with_combining_marks(sample):
+    passage, near_copy, paraphrase = sample
+    assert lexical_overlap(near_copy, passage) > OVERLAP_THRESHOLD
+    assert lexical_overlap(paraphrase, passage) < OVERLAP_THRESHOLD / 2
+
+
+def test_words_do_not_break_at_combining_marks():
+    # Devanagari vowel signs are marks, not letters: the word must stay whole.
+    assert content_words("संचालन दल के लिए") == {"संचालन", "लिए"}
+    assert len(content_words(HINDI[0])) >= 10
+    # Thai has no spaces: bigrams, with tone and vowel marks kept in place.
+    assert "ข้" in content_words("ข้อมูล") and len(content_words(THAI[0])) > 20
+
+
+def test_composed_and_decomposed_spellings_compare_equal():
+    import unicodedata
+
+    passage, near_copy, _ = FRENCH
+    nfd = unicodedata.normalize("NFD", near_copy)
+    assert nfd != near_copy
+    assert lexical_overlap(nfd, passage) == lexical_overlap(near_copy, passage) > OVERLAP_THRESHOLD
+    assert lexical_overlap(near_copy, unicodedata.normalize("NFD", passage)) > OVERLAP_THRESHOLD
+    assert normalise_question(nfd) == normalise_question(near_copy)
+    assert content_words(unicodedata.normalize("NFD", "données réalisées")) == {
+        "données",
+        "réalisées",
+    }

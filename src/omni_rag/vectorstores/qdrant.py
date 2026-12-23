@@ -7,13 +7,15 @@ Retrieval also re-reads chunks from Postgres under row-level security, so a
 point id leaking from another workspace would resolve to nothing.
 
 Every call to the Qdrant client goes through `_Guarded`, which turns a
-connection failure, timeout or unexpected response into
-`VectorStoreUnavailable`.
+connection failure, timeout, HTTP 5xx or 429 into `VectorStoreUnavailable`,
+refused credentials into `VectorStoreMisconfigured`, and any other 4xx into
+`VectorStoreRequestError`.
 """
 
 import asyncio
 import hashlib
 import logging
+import math
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -21,13 +23,17 @@ from uuid import UUID
 
 from omni_rag.settings import Settings
 from omni_rag.types import VectorItem
-from omni_rag.vectorstores.errors import VectorStoreNotConfigured, VectorStoreUnavailable
+from omni_rag.vectorstores.errors import (
+    VectorStoreMisconfigured,
+    VectorStoreNotConfigured,
+    VectorStoreRequestError,
+    VectorStoreUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
 COLLECTION_PREFIX = "omni_"
 _PAYLOAD_INDEX_FIELDS = ("workspace_id", "document_id", "chunk_config_hash")
-_DEFAULT_TIMEOUT_SECONDS = 10
 _UPSERT_BATCH = 256
 _ID_BATCH = 512
 
@@ -39,13 +45,40 @@ _clients: dict[tuple[str | None, str | None], Any] = {}
 _indexed: set[tuple[tuple[str | None, str | None], str]] = set()
 
 
-def _outage_types() -> tuple[type[BaseException], ...]:
+def _transport_errors() -> tuple[type[BaseException], ...]:
     import httpx
-    from qdrant_client.http.exceptions import ApiException
+    from qdrant_client.http.exceptions import ResponseHandlingException
 
-    # ApiException covers ResponseHandlingException (transport errors the client
-    # wrapped) and UnexpectedResponse (a non-2xx answer).
-    return (ApiException, httpx.TransportError, ConnectionError, TimeoutError, asyncio.TimeoutError)
+    # ResponseHandlingException is how the client wraps transport errors.
+    return (
+        ResponseHandlingException,
+        httpx.TransportError,
+        ConnectionError,
+        TimeoutError,
+        asyncio.TimeoutError,
+    )
+
+
+def _translate(operation: str, exc: BaseException) -> BaseException | None:
+    """The typed error for a Qdrant client failure, or None to let it through.
+
+    Only what a retry could cure counts as an outage: transport errors,
+    timeouts, HTTP 5xx and 429. Refused credentials are a configuration
+    problem, and any other 4xx means this code sent a bad request.
+    Hosts and upstream text stay in the log, never in the error.
+    """
+    from qdrant_client.http.exceptions import ApiException, UnexpectedResponse
+
+    if isinstance(exc, UnexpectedResponse):
+        code = int(exc.status_code or 0)
+        if code in (401, 403):
+            return VectorStoreMisconfigured("qdrant", "the server refused the credentials")
+        if code == 429 or code >= 500 or code == 0:
+            return VectorStoreUnavailable("qdrant", operation)
+        return VectorStoreRequestError("qdrant", operation, code)
+    if isinstance(exc, (*_transport_errors(), ApiException)):
+        return VectorStoreUnavailable("qdrant", operation)
+    return None
 
 
 class _Guarded:
@@ -60,10 +93,12 @@ class _Guarded:
         async def call(*args: Any, **kwargs: Any) -> Any:
             try:
                 return await method(*args, **kwargs)
-            except _outage_types() as exc:
-                # Hosts and upstream text stay in the log, not in the error.
+            except Exception as exc:
+                typed = _translate(operation, exc)
+                if typed is None:
+                    raise
                 logger.warning("qdrant %s failed: %r", operation, exc)
-                raise VectorStoreUnavailable("qdrant", operation) from exc
+                raise typed from exc
 
         return call
 
@@ -87,14 +122,23 @@ def _client(settings: Settings) -> Any:
         from qdrant_client import AsyncQdrantClient
 
         if settings.qdrant_url:
-            _clients[key] = AsyncQdrantClient(
-                url=settings.qdrant_url,
-                api_key=settings.qdrant_api_key,
-                timeout=int(getattr(settings, "qdrant_timeout_seconds", _DEFAULT_TIMEOUT_SECONDS)),
-                # The version probe is a blocking call made while building the
-                # client; an unreachable server must not stall the event loop.
-                check_compatibility=False,
-            )
+            # The client takes whole seconds. Rounding up (never down to 0, which
+            # would make every call time out at once) keeps a sub-second setting usable.
+            timeout = max(1, math.ceil(float(settings.qdrant_timeout_seconds)))
+            try:
+                _clients[key] = AsyncQdrantClient(
+                    url=settings.qdrant_url,
+                    api_key=settings.qdrant_api_key,
+                    timeout=timeout,
+                    # The version probe is a blocking call made while building the
+                    # client; an unreachable server must not stall the event loop.
+                    check_compatibility=False,
+                )
+            except Exception as exc:
+                # The client parses the URL while it is built. The URL itself
+                # stays in the log.
+                logger.warning("qdrant client could not be built: %r", exc)
+                raise VectorStoreMisconfigured("qdrant", "QDRANT_URL is not a usable URL") from exc
         elif settings.qdrant_location == ":memory:":
             _clients[key] = AsyncQdrantClient(location=":memory:")
         else:

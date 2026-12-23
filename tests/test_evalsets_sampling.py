@@ -118,7 +118,10 @@ def test_passage_at_rebuilds_the_same_passage():
             assert passage_at(D1, doc, p.char_start, p.char_end) == p
 
 
-def test_sampling_does_not_depend_on_any_chunker_or_tokenizer():
+def test_sampling_module_imports_no_chunker_tokenizer_or_config_code():
+    """Import check only. That the sampled passages do not change with the chunks
+    that exist is tested as behaviour in test_evalsets_generate.py
+    (`test_sampled_passages_are_the_same_whatever_chunks_exist`)."""
     tree = ast.parse(Path(sampling.__file__).read_text())
     imported = set()
     for node in ast.walk(tree):
@@ -127,3 +130,36 @@ def test_sampling_does_not_depend_on_any_chunker_or_tokenizer():
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
     assert not any("chunker" in m or "tiktoken" in m or "config_spec" in m for m in imported)
+
+
+SHORT_SECTIONS = (
+    "# Ops\n\n## Backups\n\nDatabase backups run every night at two in the morning and are kept"
+    " for thirty five days in a second region.\n\n## Deploys\n\nDeploys are frozen from Friday"
+    " noon until Monday morning. The rollback command is documented under error code ZX-4417 in"
+    " the runbook.\n\n## Contact\n\nAsk the platform team.\n\n## Ports\n\n"
+    "80 443 5432 6379 8000 8080 9000 9090 9200 9300\n"
+)
+
+
+def test_a_section_shorter_than_the_target_is_one_passage_as_a_whole():
+    doc = parse_markdown(SHORT_SECTIONS.encode())
+    groups = candidate_passages(D1, doc, target_words=40)
+    passages = [p for group in groups for p in group]
+    # About twenty words each: below the usual minimum, kept because each is a whole section.
+    assert [p.heading_path[-1] for p in passages] == ["Backups", "Deploys"]
+    assert all(len(p.text.split()) < sampling.MIN_PASSAGE_WORDS for p in passages)
+    assert passages[0].text.startswith("Database backups run") and passages[0].text.endswith(
+        "region."
+    )
+    assert passages[1].text.endswith("in the runbook.")
+    # The boilerplate filters still apply to whole sections: a three-word
+    # section and a row of numbers are not passages.
+    assert sample_passages({D1: doc}, 10, seed=1, target_words=40) and len(passages) == 2
+
+
+def test_a_short_leftover_at_the_end_of_a_long_section_is_still_dropped():
+    sentence = "The operations team reviews every incident report within two working days. "
+    doc = ParsedDoc(text=sentence * 9 + "A short tail of nine words ends this section.")
+    (group,) = candidate_passages(D1, doc, target_words=40)
+    assert all(len(p.text.split()) >= sampling.MIN_PASSAGE_WORDS for p in group)
+    assert "short tail" not in " ".join(p.text for p in group)

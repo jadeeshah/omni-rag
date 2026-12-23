@@ -16,6 +16,10 @@ from omni_rag.types import ParsedDoc
 
 DEFAULT_PASSAGE_WORDS = 120
 MIN_PASSAGE_WORDS = 25
+# A section shorter than the target is used whole rather than skipped, so a
+# corpus of short sections still yields passages. It must still say something:
+# fewer words than this is a label or a fragment, not a passage.
+MIN_SECTION_WORDS = 8
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])[\"')\]]*\s+|\n[ \t]*\n\s*")
 _WORD = re.compile(r"\S+")
@@ -107,8 +111,9 @@ def candidate_passages(
 ) -> list[list[Passage]]:
     """Non-overlapping passages of about `target_words` words, grouped by section.
 
-    A passage is a run of whole sentences inside one section. Sections with no
-    usable passage are left out.
+    A passage is a run of whole sentences inside one section. A section shorter
+    than the target is one passage as a whole. Sections with no usable passage
+    are left out.
     """
     grouped: list[list[Passage]] = []
     for section in _sections(doc):
@@ -122,9 +127,13 @@ def candidate_passages(
             words += _word_count(doc.text[a:b])
             if words < target_words and i < len(spans) - 1:
                 continue
+            # One window that is the whole section: the section is shorter than
+            # the target, and the lower minimum applies.
+            whole_section = window_start == spans[0][0] and i == len(spans) - 1
+            min_words = MIN_SECTION_WORDS if whole_section else MIN_PASSAGE_WORDS
             s, e = _trimmed(doc.text, window_start, b)
             window_start, words = None, 0
-            if e > s and not is_boilerplate(doc.text[s:e]):
+            if e > s and not is_boilerplate(doc.text[s:e], min_words):
                 passages.append(
                     Passage(
                         document_id=document_id,

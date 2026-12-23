@@ -711,16 +711,35 @@ async def test_store_outage_during_ingest_is_a_failed_attempt_that_is_retried(
         assert (await client.get(f"/configs/{cfg['id']}/index")).json()["status"] == "ready"
 
 
-@pytest.mark.parametrize("question", ["   ", "\n\t ", "what is\x00 the leave policy?", "\x00"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "   ",
+        "\n\t ",
+        "what is\x00 the leave policy?",
+        "\x00",
+        "leave \ud800 policy",  # a lone surrogate: cannot be stored or even encoded
+        "\ud83d",
+        "\u200b\u200d\ufeff",  # zero-width only: nothing to read
+        "\x01\x02 \u200e",  # control and format characters only
+    ],
+)
 async def test_unusable_question_is_422_before_anything_is_spent(
     pool, workspace, storage, question
 ):
+    import json
+
     queue = QueueStub()
     app = create_app(pool=pool, storage=storage, redis=queue)
     async with _client(app, workspace) as client:
         cfg = await _indexed(client, queue, pool, storage)
-        r = await client.post(f"/configs/{cfg['id']}/query", json={"question": question})
+        r = await client.post(
+            f"/configs/{cfg['id']}/query",
+            content=json.dumps({"question": question}),  # escapes keep the surrogate on the wire
+            headers={"content-type": "application/json"},
+        )
         assert r.status_code == 422, r.text
+        assert "question" in r.text
     assert await _usage(pool, workspace.id) == []  # no embed_query, no generate
     async with workspace_tx(pool, workspace.id) as conn:
         assert await conn.fetchval("select count(*) from query_logs") == 0
@@ -739,3 +758,76 @@ async def test_question_is_trimmed_and_the_length_limit_holds_over_http(pool, wo
         longest = await client.post(url, json={"question": "x" * 4000})
         assert longest.status_code == 200 and longest.json()["refused"] is True
         assert (await client.post(url, json={"question": "x" * 4001})).status_code == 422
+
+
+class _StatusServer:
+    """A local HTTP server answering every request with one status code."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    async def _handle(self, reader, writer) -> None:
+        while (await reader.readline()).strip():
+            pass
+        body = b'{"status": {"error": "secret upstream detail"}}'
+        writer.write(
+            f"HTTP/1.1 {self.status} X\r\ncontent-type: application/json\r\n"
+            f"content-length: {len(body)}\r\nconnection: close\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+
+    async def __aenter__(self) -> str:
+        import asyncio
+
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        return f"http://127.0.0.1:{self.server.sockets[0].getsockname()[1]}"
+
+    async def __aexit__(self, *exc) -> None:
+        self.server.close()
+        await self.server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    ("upstream", "status", "detail"),
+    [
+        (401, 503, "vector store 'qdrant' is not available on this server"),
+        (403, 503, "vector store 'qdrant' is not available on this server"),
+        (503, 503, "vector store 'qdrant' is unavailable; try again"),
+        (400, 500, None),  # our own bad request: an error to fix, not "try again"
+    ],
+)
+async def test_store_refusals_are_not_reported_as_outages(
+    pool, workspace, storage, qdrant_memory, monkeypatch, upstream, status, detail
+):
+    from omni_rag.settings import get_settings
+    from omni_rag.vectorstores import qdrant
+
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers={"Authorization": f"Bearer {workspace.api_key}"},
+    )
+    async with client, _StatusServer(upstream) as url:
+        await client.post("/documents", files={"file": ("handbook.md", HANDBOOK, "text/markdown")})
+        cfg = (await client.post("/configs", json={"name": "qd", "spec": QDRANT_SPEC})).json()
+        await client.post(f"/configs/{cfg['id']}/index")
+        assert await _run_worker(queue, pool, storage) == ["succeeded"]
+
+        monkeypatch.setattr(get_settings(), "qdrant_location", None)
+        monkeypatch.setattr(get_settings(), "qdrant_url", url)
+        qdrant.reset_clients()
+        try:
+            for r in (
+                await client.post(f"/configs/{cfg['id']}/query", json={"question": "leave?"}),
+                await client.get(f"/configs/{cfg['id']}/index"),
+            ):
+                assert r.status_code == status, r.text
+                if detail is not None:
+                    assert r.json() == {"detail": detail}
+                assert "secret upstream detail" not in r.text and "127.0.0.1" not in r.text
+        finally:
+            qdrant.reset_clients()

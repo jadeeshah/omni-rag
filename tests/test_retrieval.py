@@ -228,13 +228,19 @@ async def test_keyword_top_k_and_deterministic_tie_break(pool, workspace):
         "x" * 4000,
     ],
 )
-async def test_keyword_survives_hostile_and_empty_questions(pool, workspace, question):
+async def test_hostile_and_empty_questions_search_as_plain_words(pool, workspace, question):
     spec = _keyword_spec()
     await seed_chunks(pool, workspace.id, spec, KEYWORD_TEXTS, embed=False)
     hits = await _keyword(pool, workspace.id, spec, question)  # must not raise
-    assert isinstance(hits, list)
     if not any(ch.isalnum() for ch in question) or question.startswith("the of"):
         assert hits == []
+    # Quotes, operators and SQL are only ever text: the result is exactly what
+    # the question's bare words find (nothing at all for 4000 x's).
+    words_only = "".join(ch if ch.isalnum() else " " for ch in question)
+    plain = await _keyword(pool, workspace.id, spec, words_only)
+    assert [(h.chunk_id, h.score) for h in hits] == [(h.chunk_id, h.score) for h in plain]
+    assert bool(hits) == ("battery" in question or "revenue" in question)
+    assert len(question) < 4000 or hits == []
     async with workspace_tx(pool, workspace.id) as conn:  # and nothing was dropped
         assert await conn.fetchval("select count(*) from chunks") == len(KEYWORD_TEXTS)
 

@@ -20,7 +20,11 @@ GEN = {
     "passage_words": 40,
     "generator": {"provider": "fake", "model": "fake"},
 }
-PASSAGE = "Database backups are taken every night at two in the morning by the operations team."
+# markdown_doc() repeats each topic, so the sentence alone would be ambiguous;
+# with its "note 1." prefix it occurs exactly once in a document.
+PASSAGE = (
+    "note 1. Database backups are taken every night at two in the morning by the operations team."
+)
 
 
 class QueueStub:
@@ -226,7 +230,7 @@ async def test_human_cases_and_evidence_validation(client, pool, workspace):
                 {"document_id": str(doc_id), "page": 1, "passage": PASSAGE.replace(" ", "\n  ", 3)},
                 {
                     "document_id": str(doc_id),
-                    "passage": "The oncall engineer rotates every Tuesday",
+                    "passage": "note 1. The oncall engineer rotates every Tuesday",
                 },
             ],
         },
@@ -599,12 +603,12 @@ async def test_evidence_needs_a_meaningful_passage_on_a_page_it_occurs_on(client
         body = {"question": "Q?", "gold_evidence": [{"document_id": str(doc_id), **item}]}
         return await client.post(url, headers=auth(workspace), json=body)
 
-    # Too short to pin anything down, even though each occurs in the text.
-    for passage in ("e", "of", "at two", "the"):
+    # Nothing to pin down: fewer than two letters or digits.
+    for passage in ("e", "%", "-- !"):
         resp = await post(passage=passage)
-        assert resp.status_code == 422 and "too short" in resp.json()["detail"], passage
-    # Short exact facts and a three-word quote are fine; the page is filled in.
-    for passage, page in (("ZX-4417", 1), ("every Tuesday", 2), ("at two in", 1)):
+        assert resp.status_code == 422 and "letters or digits" in resp.json()["detail"], passage
+    # Short exact facts are fine when they occur once; the page is filled in.
+    for passage, page in (("ZX-4417", 1), ("every Tuesday", 2), ("at two in", 1), ("ten", 2)):
         resp = await post(passage=passage)
         assert resp.status_code == 201, passage
         assert resp.json()["gold_evidence"][0]["page"] == page
@@ -613,9 +617,15 @@ async def test_evidence_needs_a_meaningful_passage_on_a_page_it_occurs_on(client
     wrong = await post(passage="every Tuesday at ten", page=1)
     assert wrong.status_code == 422 and "page 1" in wrong.json()["detail"]
     assert (await post(passage="ZX-4417", page=9999)).status_code == 422
-    # On both pages: either is accepted, and the first is used when none is given.
-    assert (await post(passage="Database backups", page=2)).status_code == 201
-    assert (await post(passage="Database backups")).json()["gold_evidence"][0]["page"] == 1
+    # Occurring more than once is ambiguous: a page must say which one is meant.
+    for passage in ("Database backups", "Database", "at"):
+        unclear = await post(passage=passage)
+        assert unclear.status_code == 422, passage
+        assert "ambiguous" in unclear.json()["detail"] and "page" in unclear.json()["detail"]
+    for page in (1, 2):
+        resp = await post(passage="Database backups", page=page)
+        assert resp.status_code == 201
+        assert resp.json()["gold_evidence"][0]["page"] == page
     # Editing goes through the same checks.
     case = (await post(passage="ZX-4417")).json()
     bad = await client.patch(
@@ -650,3 +660,126 @@ async def test_a_given_page_is_refused_when_the_document_has_no_page_information
         url, headers=auth(workspace), json={"question": "Q?", "gold_evidence": [item | {"page": 1}]}
     )
     assert refused.status_code == 422 and "no page information" in refused.json()["detail"]
+
+
+async def test_short_exact_facts_are_valid_evidence_in_any_script(client, pool, workspace):
+    text = (
+        "The office moved to Paris in 2019 when the CEO signed the lease. Coffee costs $4.50, "
+        "margins rose 42% and the depot is 12 km away. 支社は東京にあります。保存期間は三十天です。"
+    )
+    doc_id = await add_document(pool, workspace.id, text.encode(), "facts.md", parsed=False)
+    async with workspace_tx(pool, workspace.id) as conn:
+        await conn.execute(
+            "insert into parsed_docs (workspace_id, document_id, parser_config_hash, text)"
+            " values ($1, $2, 'test-parser', $3)",
+            workspace.id,
+            doc_id,
+            text,
+        )
+    es = await make_set(client, workspace)
+    url = f"/eval-sets/{es['id']}/cases"
+
+    async def post(passage):
+        body = {
+            "question": "Q?",
+            "gold_evidence": [{"document_id": str(doc_id), "passage": passage}],
+        }
+        return await client.post(url, headers=auth(workspace), json=body)
+
+    for fact in ("Paris", "2019", "CEO", "$4.50", "42%", "12 km", "東京", "三十天"):
+        resp = await post(fact)
+        assert resp.status_code == 201, (fact, resp.text)
+    # No pages to tell two occurrences apart: the only way out is a longer quote.
+    unclear = await post("the")
+    assert unclear.status_code == 422
+    assert "ambiguous" in unclear.json()["detail"] and "longer passage" in unclear.json()["detail"]
+    assert (await post("the CEO signed")).status_code == 201
+
+
+async def test_unstorable_text_is_a_422_on_every_field_never_a_500(client, pool, workspace):
+    doc_id = await add_document(pool, workspace.id, markdown_doc("Alpha"))
+    hdr = auth(workspace) | {"content-type": "application/json"}
+    for bad in ("\x00", "\ud800"):
+        assert (
+            await client.post("/eval-sets", headers=hdr, content=json.dumps({"name": f"n{bad}"}))
+        ).status_code == 422, repr(bad)
+    assert (
+        await client.post("/eval-sets", headers=hdr, json={"name": " \u200b "})
+    ).status_code == 422
+    es = await make_set(client, workspace)
+    url = f"/eval-sets/{es['id']}/cases"
+    case = (await client.post(url, headers=hdr, json={"question": "Fine?"})).json()
+    evidence = [{"document_id": str(doc_id), "passage": PASSAGE}]
+    for bad in ("\x00", "\ud800"):
+        bodies = {
+            "question": {"question": f"Why{bad}?"},
+            "reference_answer": {"question": "Why?", "reference_answer": f"Because{bad}."},
+            "passage": {
+                "question": "Why?",
+                "gold_evidence": [{"document_id": str(doc_id), "passage": PASSAGE + bad}],
+            },
+        }
+        for field, body in bodies.items():
+            raw = json.dumps(body)  # ensure_ascii keeps the surrogate as an escape
+            created = await client.post(url, headers=hdr, content=raw)
+            assert created.status_code == 422, (field, repr(bad), created.text)
+            assert field in created.text
+            patch = {k: v for k, v in body.items() if k != "question" or field == "question"}
+            edited = await client.patch(
+                f"/eval-cases/{case['id']}", headers=hdr, content=json.dumps(patch)
+            )
+            assert edited.status_code == 422, (field, repr(bad), edited.text)
+    # Questions with nothing to read (zero-width only) are refused too.
+    for blank in ("\u200b\u200d", "\ufeff \u200e"):
+        assert (await client.post(url, headers=hdr, json={"question": blank})).status_code == 422
+    # Nothing was written by any of the refused requests.
+    assert (await client.get(url, headers=hdr)).json()["total"] == 1
+    ok = await client.patch(
+        f"/eval-cases/{case['id']}", headers=hdr, json={"gold_evidence": evidence}
+    )
+    assert ok.status_code == 200
+
+
+async def test_a_generation_that_plans_nothing_is_shown_as_failed_with_its_reason(
+    client, pool, workspace, queue, storage
+):
+    # A document with nothing usable: a label and a row of numbers.
+    await add_document(
+        pool, workspace.id, b"# T\n\n## A\n\nToo short.\n\n## B\n\n1 2 3 4 5 6 7 8 9\n"
+    )
+    es = await make_set(client, workspace)
+    resp = await client.post(f"/eval-sets/{es['id']}/generate", headers=auth(workspace), json=GEN)
+    assert resp.status_code == 202
+    assert await run_queued(queue, pool, storage) == ["failed"]
+
+    last = (await client.get(f"/eval-sets/{es['id']}", headers=auth(workspace))).json()[
+        "last_generation"
+    ]
+    assert last["status"] == "failed" and last["error"].startswith("nothing to generate")
+    assert "no usable passage" in last["no_passages_reason"]
+    assert last["result"]["planned"] == 0 and last["result"]["cases_written"] == 0
+    job = (await client.get(f"/jobs/{resp.json()['job_id']}", headers=auth(workspace))).json()
+    assert job["status"] == "failed" and "no usable passage" in job["result"]["no_passages_reason"]
+    # The set is not left blocked by the failed job.
+    again = await client.post(f"/eval-sets/{es['id']}/generate", headers=auth(workspace), json=GEN)
+    assert again.status_code == 202
+
+
+async def test_short_sections_generate_cases_over_http(client, pool, workspace, queue, storage):
+    text = (
+        b"# Ops\n\n## Backups\n\nDatabase backups run every night at two in the morning and are"
+        b" kept for thirty five days in a second region.\n\n## Deploys\n\nDeploys are frozen from"
+        b" Friday noon until Monday morning. The rollback command is documented under error code"
+        b" ZX-4417 in the runbook.\n"
+    )
+    await add_document(pool, workspace.id, text)
+    es = await make_set(client, workspace)
+    body = GEN | {"n_passages": 2, "passage_words": 40}
+    resp = await client.post(f"/eval-sets/{es['id']}/generate", headers=auth(workspace), json=body)
+    assert resp.status_code == 202
+    assert await run_queued(queue, pool, storage) == ["succeeded"]
+    last = (await client.get(f"/eval-sets/{es['id']}", headers=auth(workspace))).json()[
+        "last_generation"
+    ]
+    assert last["no_passages_reason"] is None
+    assert (last["result"]["planned"], last["result"]["cases_written"]) == (2, 2)

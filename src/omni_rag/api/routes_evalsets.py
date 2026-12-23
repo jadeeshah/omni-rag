@@ -20,6 +20,7 @@ from omni_rag.evalsets.evidence import EvidenceError, EvidenceItem, validate_evi
 from omni_rag.evalsets.generate import GENERATE_JOB_KIND, get_writer
 from omni_rag.evalsets.sampling import DEFAULT_PASSAGE_WORDS
 from omni_rag.generation.errors import ProviderNotConfigured
+from omni_rag.textcheck import checked_text, has_visible_text
 from omni_rag.worker.evalgen import GenerationAlreadyActive, enqueue_generation
 
 router = APIRouter(prefix="/eval-sets", tags=["eval sets"])
@@ -35,8 +36,36 @@ CASE_COLUMNS = (
 )
 
 
+def _stored(what: str) -> Any:
+    """Validator for a text field that ends up in Postgres: no NUL, no lone surrogate."""
+
+    def check(value: str | None) -> str | None:
+        return None if value is None else checked_text(value, what)
+
+    return check
+
+
+def _clean_question(value: str | None) -> str | None:
+    """Strip first, then validate: a question of spaces is no question."""
+    if value is None:
+        return None
+    value = checked_text(value, "question").strip()
+    if not has_visible_text(value):
+        raise ValueError("question is empty")
+    return value
+
+
+def _clean_name(value: str) -> str:
+    value = checked_text(value, "name").strip()
+    if not has_visible_text(value):
+        raise ValueError("name is empty")
+    return value
+
+
 class EvalSetCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
+
+    _name = field_validator("name")(_clean_name)
 
 
 class GenerateBody(BaseModel):
@@ -48,18 +77,6 @@ class GenerateBody(BaseModel):
     generator: GeneratorSpec
 
 
-def _clean_question(value: str | None) -> str | None:
-    """Strip first, then validate: a question of spaces is no question."""
-    if value is None:
-        return None
-    value = value.strip()
-    if not value:
-        raise ValueError("question is empty")
-    if "\x00" in value:
-        raise ValueError("question contains a NUL character")
-    return value
-
-
 class CaseCreate(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     reference_answer: str | None = Field(default=None, max_length=8000)
@@ -67,6 +84,7 @@ class CaseCreate(BaseModel):
     unanswerable: bool = False
 
     _question = field_validator("question")(_clean_question)
+    _answer = field_validator("reference_answer")(_stored("reference_answer"))
 
 
 class CasePatch(BaseModel):
@@ -76,6 +94,7 @@ class CasePatch(BaseModel):
     review_status: ReviewStatus | None = None
 
     _question = field_validator("question")(_clean_question)
+    _answer = field_validator("reference_answer")(_stored("reference_answer"))
 
 
 def _case(row: Any) -> dict[str, Any]:
@@ -165,11 +184,14 @@ async def get_eval_set(eval_set_id: UUID, auth: Auth, pool: Pool) -> dict[str, A
     out["by_source"] = {r["source"]: r["n"] for r in by_source}
     out["last_generation"] = None
     if last is not None:
+        result = json.loads(last["result"]) if last["result"] else None
         out["last_generation"] = {
             "job_id": last["id"],
             "status": last["status"],
             "error": last["error"],
-            "result": json.loads(last["result"]) if last["result"] else None,
+            # Why the job planned no passages at all, when that is what happened.
+            "no_passages_reason": (result or {}).get("no_passages_reason"),
+            "result": result,
             "created_at": last["created_at"],
             "finished_at": last["finished_at"],
         }

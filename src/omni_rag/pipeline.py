@@ -26,6 +26,7 @@ from omni_rag.query_transform import transform_query
 from omni_rag.rerank.base import Reranker
 from omni_rag.retrieval import RetrievedChunk, retrieve
 from omni_rag.settings import get_settings
+from omni_rag.textcheck import has_visible_text, unstorable_reason
 from omni_rag.tracing import Trace, export_to_langfuse
 from omni_rag.types import LLM, Embedder, VectorStore
 from omni_rag.vectorstores import get_vector_store
@@ -64,17 +65,19 @@ class Answer:
 
 
 class InvalidQuestion(ValueError):
-    """The question is empty after trimming, or contains a NUL character
-    (Postgres text cannot store one, so the query could never be logged)."""
+    """The question has nothing to read (empty, or only whitespace, control or
+    zero-width characters), or holds a character that cannot be stored (NUL, a
+    lone surrogate), so the query could never be logged."""
 
 
 def clean_question(question: str) -> str:
     """Trimmed question, or InvalidQuestion. Called before anything is spent."""
+    reason = unstorable_reason(question)
+    if reason is not None:
+        raise InvalidQuestion(f"the question contains {reason}")
     cleaned = question.strip()
-    if not cleaned:
+    if not has_visible_text(cleaned):
         raise InvalidQuestion("the question is empty")
-    if "\x00" in cleaned:
-        raise InvalidQuestion("the question contains a NUL character")
     return cleaned
 
 

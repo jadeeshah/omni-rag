@@ -1,4 +1,4 @@
-"""Recover ingest jobs the queue lost.
+"""Recover jobs the queue lost (ingest and eval generation).
 
 Two ways a job row can be stranded:
 - `queued` but nothing in the queue will run it (the process died between
@@ -7,7 +7,8 @@ Two ways a job row can be stranded:
 - `running` but its worker died without recording an outcome.
 
 The sweeper runs on a schedule inside the worker, turns stale `running` rows
-into a failed attempt, and re-enqueues stale `queued` rows. Re-enqueueing a row
+into a failed attempt (ingest) or a failed job (eval generation), and
+re-enqueues stale `queued` rows. Re-enqueueing a row
 that is in fact still in the queue is harmless: `start_attempt` only claims
 rows that are `queued`, so the second delivery does nothing.
 """
@@ -22,8 +23,9 @@ import asyncpg
 from omni_rag.db import workspace_tx
 from omni_rag.evalsets.generate import GENERATE_JOB_KIND
 from omni_rag.ingest import INGEST_JOB_KIND, refresh_index_status
-from omni_rag.jobs import mark_failed_attempt
+from omni_rag.jobs import fail_job, mark_failed_attempt
 from omni_rag.worker.enqueue import enqueue_ingest_job
+from omni_rag.worker.evalgen import GENERATE_TASK
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +34,15 @@ JOB_TIMEOUT_SECONDS = 900
 # is not picked up early.
 QUEUED_STALE_AFTER = timedelta(minutes=30)
 RUNNING_STALE_AFTER = timedelta(seconds=JOB_TIMEOUT_SECONDS + 120)
-# Far longer than any retry backoff, and long enough to sit out an ordinary
-# backlog: a generation job still `queued` after this was lost on its way to
-# the queue (or its retry was), and nothing will ever pick it up.
-GENERATION_QUEUED_STALE_AFTER = timedelta(hours=2)
+# A generation job still `queued` after this was lost on its way to the queue
+# (or its retry was). Longer than the task's longest retry backoff (300 s), so a
+# job waiting for its retry is left alone; short, because while the job counts
+# as active it blocks new generate requests for its eval set. Such a job is put
+# back on the queue: it is safe to deliver twice (`start_attempt` claims a
+# queued row once, and the job resumes from its stored plan). After
+# GENERATION_MAX_SWEEPS tries with no worker picking it up, it is failed.
+GENERATION_QUEUED_STALE_AFTER = timedelta(minutes=10)
+GENERATION_MAX_SWEEPS = 3
 
 
 async def sweep_workspace(
@@ -55,26 +62,63 @@ async def sweep_workspace(
             INGEST_JOB_KIND,
             running_stale_after,
         )
-        # Eval generation keeps its progress in the job payload and is not
-        # re-run by the sweeper: a run whose worker died, or a job that never
-        # reached the queue, is failed for good. A new generate request picks up
-        # the passages it had not covered. (While such a job is still counted as
-        # active it also blocks new requests for its eval set.)
+        # A generation run whose worker died is failed for good: it keeps its
+        # progress in the job payload, and a new generate request picks up the
+        # passages it had not covered.
         dead_generation = await conn.fetch(
-            "update jobs set status = 'failed', finished_at = now(), error = case status"
-            "  when 'running' then 'worker stopped responding (no result recorded)'"
-            "  else 'never picked up by a worker (lost on its way to the queue)' end"
-            " where kind = $1 and ("
-            "  (status = 'running' and started_at < now() - $2::interval)"
-            "  or (status = 'queued'"
-            "      and coalesce(finished_at, created_at) < now() - $3::interval))"
+            "update jobs set status = 'failed', finished_at = now(),"
+            " error = 'worker stopped responding (no result recorded)'"
+            " where kind = $1 and status = 'running' and started_at < now() - $2::interval"
             " returning id",
             GENERATE_JOB_KIND,
             running_stale_after,
+        )
+        # Stale since it was created, last attempted, or last swept.
+        lost_generation = await conn.fetch(
+            "select id, coalesce((payload->>'sweeps')::int, 0) as sweeps from jobs"
+            " where kind = $1 and status = 'queued' and greatest("
+            "  coalesce(finished_at, created_at),"
+            "  coalesce((payload->>'swept_at')::timestamptz, '-infinity')"
+            " ) < now() - $2::interval",
+            GENERATE_JOB_KIND,
             generation_queued_stale_after,
         )
     released: list[UUID] = []  # back to queued; known not to be running
     failed = len(dead_generation)
+    requeued_generation = 0
+    for row in lost_generation:
+        if row["sweeps"] >= GENERATION_MAX_SWEEPS:
+            await fail_job(
+                pool,
+                workspace_id,
+                row["id"],
+                f"never picked up by a worker (re-queued {row['sweeps']} times)",
+            )
+            failed += 1
+            continue
+        sweep = row["sweeps"] + 1
+        async with workspace_tx(pool, workspace_id) as conn:
+            await conn.execute(
+                "update jobs set payload = payload || jsonb_build_object("
+                " 'sweeps', $2::int, 'swept_at', now()::text) where id = $1 and status = 'queued'",
+                row["id"],
+                sweep,
+            )
+        try:
+            # A fresh queue id: the queue would ignore the original one while it
+            # still remembers that job.
+            await redis.enqueue_job(
+                GENERATE_TASK,
+                str(row["id"]),
+                str(workspace_id),
+                _job_id=f"{row['id']}:sweep{sweep}",
+            )
+        except Exception:
+            # Counted as a sweep all the same, so a queue that stays down ends
+            # in a failed job rather than an eval set blocked for ever.
+            logger.exception("sweeper: could not re-queue generation job %s", row["id"])
+            continue
+        requeued_generation += 1
     for row in stuck:
         final = await mark_failed_attempt(
             pool, workspace_id, row["id"], "worker stopped responding (no result recorded)"
@@ -116,7 +160,7 @@ async def sweep_workspace(
             # For example its vector store is unreachable. One config must not
             # stop the sweep; the status is recomputed on the next read.
             logger.exception("sweeper: could not refresh index status for config %s", config_id)
-    return {"requeued": len(stale), "failed": failed}
+    return {"requeued": len(stale) + requeued_generation, "failed": failed}
 
 
 async def sweep_stale_jobs(pool: asyncpg.Pool, redis: Any) -> dict[str, int]:

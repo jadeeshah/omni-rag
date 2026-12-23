@@ -629,7 +629,18 @@ async def test_spend_before_a_failure_is_still_recorded(pool, workspace):
         assert await conn.fetchval("select count(*) from usage_log") == 1
 
 
-@pytest.mark.parametrize("question", ["", "   ", "\n", "leave\x00policy"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "",
+        "   ",
+        "\n",
+        "leave\x00policy",
+        "leave \ud800 policy",
+        "\u200b\u200d",
+        "\x07\u200e \ufeff",
+    ],
+)
 async def test_answer_rejects_an_unusable_question_before_any_spend(pool, workspace, question):
     from omni_rag.pipeline import InvalidQuestion
 
