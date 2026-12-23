@@ -1,4 +1,4 @@
-"""Recover jobs the queue lost (ingest and eval generation).
+"""Recover jobs the queue lost (ingest, eval generation and eval runs).
 
 Two ways a job row can be stranded:
 - `queued` but nothing in the queue will run it (the process died between
@@ -26,6 +26,7 @@ from omni_rag.ingest import INGEST_JOB_KIND, refresh_index_status
 from omni_rag.jobs import fail_job, mark_failed_attempt
 from omni_rag.worker.enqueue import enqueue_ingest_job
 from omni_rag.worker.evalgen import GENERATE_TASK
+from omni_rag.worker.evalrun import sweep_eval_runs
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +161,13 @@ async def sweep_workspace(
             # For example its vector store is unreachable. One config must not
             # stop the sweep; the status is recomputed on the next read.
             logger.exception("sweeper: could not refresh index status for config %s", config_id)
-    return {"requeued": len(stale) + requeued_generation, "failed": failed}
+    eval_runs = await sweep_eval_runs(
+        pool, redis, workspace_id, running_stale_after=running_stale_after
+    )
+    return {
+        "requeued": len(stale) + requeued_generation + eval_runs["requeued"],
+        "failed": failed + eval_runs["failed"],
+    }
 
 
 async def sweep_stale_jobs(pool: asyncpg.Pool, redis: Any) -> dict[str, int]:

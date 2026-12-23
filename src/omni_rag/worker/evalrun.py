@@ -1,0 +1,200 @@
+"""Worker task, enqueue and sweeping for eval runs.
+
+The job row and the run row move together: the run is `queued` while its job
+waits (or waits to retry), `running` while a worker has it, and ends `succeeded`
+with its summary or `failed` with the job's error. A run can always be resumed:
+results are stored per case, and finished cases are never paid for twice.
+"""
+
+import asyncio
+import logging
+from datetime import timedelta
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+from arq import Retry
+
+from omni_rag.db import workspace_tx
+from omni_rag.evals.runner import EVAL_RUN_JOB_KIND, NotFound, run_eval
+from omni_rag.generation.errors import ProviderNotConfigured
+from omni_rag.jobs import fail_job, mark_failed_attempt, mark_succeeded, start_attempt
+
+logger = logging.getLogger(__name__)
+
+EVAL_RUN_TASK = "eval_run_task"
+# A queued run job older than this was lost on its way to the queue, or is a
+# cancelled attempt waiting to be picked up again. Longer than the task's longest
+# retry backoff (300 s), so a job waiting for its retry is left alone.
+EVAL_RUN_QUEUED_STALE_AFTER = timedelta(minutes=10)
+EVAL_RUN_MAX_SWEEPS = 3
+
+
+async def set_run_status(
+    pool: asyncpg.Pool, workspace_id: UUID, run_id: UUID, status: str, error: str | None = None
+) -> None:
+    """Mirror the job's state on the run. A finished run is never changed."""
+    async with workspace_tx(pool, workspace_id) as conn:
+        await conn.execute(
+            "update eval_runs set status = $2, error = $3,"
+            " finished_at = case when $2 = 'failed' then now() end"
+            " where id = $1 and status <> 'succeeded'",
+            run_id,
+            status,
+            error,
+        )
+
+
+async def enqueue_eval_run(
+    pool: asyncpg.Pool, redis: Any, workspace_id: UUID, run_id: UUID, job_id: UUID
+) -> None:
+    """Queue a run whose job row `create_run` already wrote. Raises RuntimeError
+    when the queue refuses; job and run are then marked failed."""
+    try:
+        await redis.enqueue_job(EVAL_RUN_TASK, str(job_id), str(workspace_id), _job_id=str(job_id))
+    except Exception as exc:
+        error = f"could not be queued: {type(exc).__name__}: {exc}"
+        await fail_job(pool, workspace_id, job_id, error)
+        await set_run_status(pool, workspace_id, run_id, "failed", "the job queue was unavailable")
+        raise RuntimeError("job queue unavailable") from exc
+
+
+def _backoff_seconds(attempt: int) -> int:
+    return int(min(5 * 2 ** max(attempt - 1, 0), 300))
+
+
+async def _run_id(pool: asyncpg.Pool, workspace_id: UUID, job_id: UUID) -> UUID:
+    async with workspace_tx(pool, workspace_id) as conn:
+        value = await conn.fetchval("select payload->>'run_id' from jobs where id = $1", job_id)
+    if value is None:
+        raise LookupError(f"job {job_id} not found in workspace {workspace_id}")
+    return UUID(value)
+
+
+async def _attempt_failed(pool: asyncpg.Pool, ws: UUID, job: UUID, run: UUID, error: str) -> bool:
+    """Record a failed attempt on job and run. True when it will not run again."""
+    final = await mark_failed_attempt(pool, ws, job, error)
+    await set_run_status(pool, ws, run, "failed" if final else "queued", error)
+    return final
+
+
+async def eval_run_task(ctx: dict[str, Any], job_id: str, workspace_id: str) -> str:
+    """Run (or resume) one eval run. Returns the job's final status."""
+    pool = ctx["pool"]
+    job, ws = UUID(job_id), UUID(workspace_id)
+
+    attempt = await start_attempt(pool, ws, job)
+    if attempt is None:
+        return "skipped"  # duplicate delivery
+    run = await _run_id(pool, ws, job)
+    try:
+        # Tests inject model stand-ins; production resolves them from the config
+        # and the run's judge spec.
+        await run_eval(
+            pool,
+            ws,
+            run,
+            judge=ctx.get("eval_judge"),
+            llm=ctx.get("eval_llm"),
+            embedder=ctx.get("eval_embedder"),
+            reranker=ctx.get("eval_reranker"),
+        )
+    except (ProviderNotConfigured, NotFound) as exc:
+        # Retrying cannot help. Results already stored are kept.
+        error = f"{type(exc).__name__}: {exc}"
+        await fail_job(pool, ws, job, error)
+        await set_run_status(pool, ws, run, "failed", error)
+        return "failed"
+    except Exception as exc:
+        final = await _attempt_failed(pool, ws, job, run, f"{type(exc).__name__}: {exc}")
+        if not final:
+            raise Retry(defer=_backoff_seconds(attempt)) from exc
+        return "failed"
+    except BaseException:
+        # Timed out or shutting down; the queue does not retry that. The attempt
+        # is recorded and the job goes back to `queued` (or `failed` when out of
+        # attempts); the sweeper re-queues it and the run resumes.
+        await asyncio.shield(
+            _attempt_failed(pool, ws, job, run, "cancelled: job timed out or worker shut down")
+        )
+        raise
+    await mark_succeeded(pool, ws, job)
+    return "succeeded"
+
+
+async def sweep_eval_runs(
+    pool: asyncpg.Pool,
+    redis: Any,
+    workspace_id: UUID,
+    *,
+    queued_stale_after: timedelta = EVAL_RUN_QUEUED_STALE_AFTER,
+    running_stale_after: timedelta,
+) -> dict[str, int]:
+    """Recover eval-run jobs the queue lost. A `running` job whose worker died
+    becomes a failed attempt; a stale `queued` job is put back on the queue (safe
+    to deliver twice: `start_attempt` claims a queued row once), up to
+    EVAL_RUN_MAX_SWEEPS times before it is failed for good."""
+    async with workspace_tx(pool, workspace_id) as conn:
+        dead = await conn.fetch(
+            "select id, payload->>'run_id' as run_id from jobs"
+            " where kind = $1 and status = 'running' and started_at < now() - $2::interval",
+            EVAL_RUN_JOB_KIND,
+            running_stale_after,
+        )
+    failed = requeued = 0
+    released: list[UUID] = []
+    for row in dead:
+        final = await _attempt_failed(
+            pool,
+            workspace_id,
+            row["id"],
+            UUID(row["run_id"]),
+            "worker stopped responding (no result recorded)",
+        )
+        if final:
+            failed += 1
+        else:
+            released.append(row["id"])
+    async with workspace_tx(pool, workspace_id) as conn:
+        # Stale since it was created, last attempted, or last swept.
+        lost = await conn.fetch(
+            "select id, payload->>'run_id' as run_id,"
+            " coalesce((payload->>'sweeps')::int, 0) as sweeps from jobs"
+            " where kind = $1 and status = 'queued' and (id = any($3::uuid[]) or greatest("
+            "  coalesce(finished_at, created_at),"
+            "  coalesce((payload->>'swept_at')::timestamptz, '-infinity')"
+            " ) < now() - $2::interval)",
+            EVAL_RUN_JOB_KIND,
+            queued_stale_after,
+            released,
+        )
+    for row in lost:
+        if row["sweeps"] >= EVAL_RUN_MAX_SWEEPS:
+            error = f"never picked up by a worker (re-queued {row['sweeps']} times)"
+            await fail_job(pool, workspace_id, row["id"], error)
+            await set_run_status(pool, workspace_id, UUID(row["run_id"]), "failed", error)
+            failed += 1
+            continue
+        sweep = row["sweeps"] + 1
+        async with workspace_tx(pool, workspace_id) as conn:
+            await conn.execute(
+                "update jobs set payload = payload || jsonb_build_object("
+                " 'sweeps', $2::int, 'swept_at', now()::text) where id = $1 and status = 'queued'",
+                row["id"],
+                sweep,
+            )
+        try:
+            # A fresh queue id: the queue ignores one it still remembers.
+            await redis.enqueue_job(
+                EVAL_RUN_TASK,
+                str(row["id"]),
+                str(workspace_id),
+                _job_id=f"{row['id']}:sweep{sweep}",
+            )
+        except Exception:
+            # Counted as a sweep all the same, so a queue that stays down ends in
+            # a failed run rather than one queued for ever.
+            logger.exception("sweeper: could not re-queue eval run job %s", row["id"])
+            continue
+        requeued += 1
+    return {"requeued": requeued, "failed": failed}

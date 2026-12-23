@@ -4,11 +4,12 @@ A RAG tuning lab. Ingest a corpus, describe a pipeline as a versioned config
 (parser, chunker, embedder, vector store, retriever, generator), measure configs against one
 eval set, and promote the winner to a production endpoint.
 
-**Status: weeks 1-3 of 6.** Built so far: multi-tenant foundations, ingestion,
+**Status: weeks 1-4 of 6.** Built so far: multi-tenant foundations, ingestion,
 vector, keyword and hybrid retrieval, reranking, query rewrite, answers with
-citations and tracing, and eval-set generation with review. Not built yet: the
-eval runner and metrics, run comparison, the control panel, deployments,
-feedback, rate limits and the CI eval gate.
+citations and tracing, eval-set generation with review, and eval runs with
+metrics, confidence intervals, run comparison and a per-case diff. Not built
+yet: the control panel, deployments and the production endpoint, feedback,
+rate limits and the CI eval gate.
 
 ## What works today
 
@@ -43,6 +44,16 @@ feedback, rate limits and the CI eval gate.
   writes paraphrased questions; gold evidence is stored as quoted passages, not
   chunk ids. Cases are reviewed (accept, edit, reject), sets are frozen, and a
   new version copies the accepted cases.
+
+- **Eval runs.** A run puts one config through one frozen eval-set version
+  using the same `answer()` as production. Per case it records retrieval
+  scores (recall@k, hit@k, nDCG@k, MRR, coverage@k) from the gold passages,
+  LLM-judged faithfulness and correctness, refusal accuracy on unanswerable
+  cases, latency and cost. Every aggregate has a 95% bootstrap interval.
+  `compare` gives paired differences against a baseline run, labelled better,
+  worse or no measurable change; `diff` lists the cases that flipped. Human
+  labels on judged answers give a judge-agreement figure. Eval spend is logged
+  apart from production query spend.
 
 ## Run it locally
 
@@ -145,6 +156,7 @@ src/omni_rag/
   parsers/ chunkers/ embedders/ vectorstores/ retrieval/ rerank/ generation/
   query_transform.py   query rewrite and HyDE
   evalsets/            passage sampling, question generation, evidence checks
+  evals/               evidence matching, metrics, bootstrap statistics, judges, runner
   pipeline.py          answer()
   tracing.py           spans, optional Langfuse export
 ```

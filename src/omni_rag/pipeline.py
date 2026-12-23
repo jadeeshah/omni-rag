@@ -101,7 +101,12 @@ async def answer(
     llm: LLM | None = None,
     reranker: Reranker | None = None,
     log: bool = True,
+    usage_kind: str | None = None,
 ) -> Answer:
+    """`log=False` writes no query log and no usage. An eval run passes
+    `log=False, usage_kind="eval_answer"`: still no query log, but every model
+    call is recorded in usage_log under that kind, so eval spend is kept and is
+    never counted as production query spend."""
     clean_question(question)  # raises before anything is resolved or spent
     # Every stage the config names is resolved before any spend: a missing key or
     # package for the generator, reranker, embedder or vector store fails here.
@@ -134,16 +139,16 @@ async def answer(
             deployment_id=deployment_id,
             log=log,
         )
-        usage_logged = True
+        usage_logged = log  # with log=True, _run wrote usage beside the query log
         return result
     finally:
-        # Money spent before a failure is still recorded.
-        if log and usage and not usage_logged:
+        # Money spent is recorded whether or not the query got to its end.
+        if (log or usage_kind is not None) and usage and not usage_logged:
             try:
                 async with workspace_tx(pool, workspace_id) as conn:
-                    await _log_usage(conn, workspace_id, config_id, usage)
+                    await _log_usage(conn, workspace_id, config_id, usage, kind=usage_kind)
             except Exception:
-                logger.exception("could not record usage after a failed query")
+                logger.exception("could not record usage for a query")
 
 
 def _resolve_embedder(spec: PipelineSpec) -> Embedder:
@@ -170,12 +175,20 @@ def _resolve_reranker(spec: PipelineSpec) -> Reranker | None:
 
 
 async def _log_usage(
-    conn: asyncpg.Connection, workspace_id: UUID, config_id: UUID, usage: list[_Usage]
+    conn: asyncpg.Connection,
+    workspace_id: UUID,
+    config_id: UUID,
+    usage: list[_Usage],
+    *,
+    kind: str | None = None,
 ) -> None:
     await conn.executemany(
         "insert into usage_log (workspace_id, kind, model, tokens, cost_usd, config_id)"
         " values ($1, $2, $3, $4, $5, $6)",
-        [(workspace_id, u.kind, u.model, u.tokens, _money(u.cost_usd), config_id) for u in usage],
+        [
+            (workspace_id, kind or u.kind, u.model, u.tokens, _money(u.cost_usd), config_id)
+            for u in usage
+        ],
     )
 
 

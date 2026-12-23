@@ -52,7 +52,7 @@ MAX_ANSWER_CHARS = 4000
 # would find the answer by wording alone.
 OVERLAP_THRESHOLD = 0.7
 
-_STOPWORDS = frozenset(
+STOPWORDS = frozenset(
     "the and for are was were with that this from into what which when where who whom whose why"
     " how does did has have had can could should would will may might must not but its their"
     " there than then them they these those such any all each per about over under after before"
@@ -62,8 +62,8 @@ _SPACELESS = (
     "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # kana, CJK ideographs
     "\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u1780-\u17ff"  # Thai, Lao, Myanmar, Khmer
 )
-_SCRIPT_RUN = re.compile(f"[{_SPACELESS}]+|[^{_SPACELESS}]+")
-_IS_SPACELESS = re.compile(f"[{_SPACELESS}]")
+SCRIPT_RUN = re.compile(f"[{_SPACELESS}]+|[^{_SPACELESS}]+")
+IS_SPACELESS = re.compile(f"[{_SPACELESS}]")
 
 
 class EvalSetFrozen(RuntimeError):
@@ -79,7 +79,7 @@ class NothingToGenerate(RuntimeError):
         self.result = result
 
 
-def _words(text: str) -> list[str]:
+def words(text: str) -> list[str]:
     """Runs of letters, digits and their combining marks, NFC-normalised and casefolded."""
     text = unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
     words: list[str] = []
@@ -97,11 +97,11 @@ def _words(text: str) -> list[str]:
 
 def content_words(text: str) -> set[str]:
     terms: set[str] = set()
-    for word in _words(text):
-        for run in _SCRIPT_RUN.findall(word):
-            if _IS_SPACELESS.match(run):
+    for word in words(text):
+        for run in SCRIPT_RUN.findall(word):
+            if IS_SPACELESS.match(run):
                 terms.update(run[i : i + 2] for i in range(max(len(run) - 1, 1)))
-            elif len(run) >= 3 and run not in _STOPWORDS:
+            elif len(run) >= 3 and run not in STOPWORDS:
                 terms.add(run)
     return terms
 
@@ -117,7 +117,7 @@ def normalise_question(question: str) -> str:
     """Key for spotting the same question twice: words only, any script, casefolded.
     A question with no word characters keeps its own text as the key, so an empty
     key can never make two different questions look alike."""
-    return " ".join(_words(question)) or " ".join(question.casefold().split())
+    return " ".join(words(question)) or " ".join(question.casefold().split())
 
 
 # --- prompt ----------------------------------------------------------------

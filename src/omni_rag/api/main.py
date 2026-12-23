@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from omni_rag.api import (
     routes_configs,
     routes_documents,
+    routes_evalruns,
     routes_evalsets,
     routes_jobs,
     routes_pipeline,
@@ -80,4 +81,5 @@ def create_app(
     app.include_router(routes_pipeline.router)
     app.include_router(routes_evalsets.router)
     app.include_router(routes_evalsets.cases_router)
+    app.include_router(routes_evalruns.router)
     return app
