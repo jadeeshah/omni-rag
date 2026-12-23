@@ -15,7 +15,7 @@ from omni_rag.db import workspace_tx
 from omni_rag.embedders import FakeEmbedder
 from omni_rag.embedders._http import ProviderError
 from omni_rag.generation import NOT_IN_DOCUMENTS, FakeLLM, ProviderNotConfigured
-from omni_rag.pipeline import answer
+from omni_rag.pipeline import answer, retrieval_before_failure
 from omni_rag.rerank import RerankResult
 from omni_rag.types import LLMResult
 
@@ -323,6 +323,12 @@ async def test_reranker_reorders_truncates_and_citations_follow_the_new_order(po
 
     assert [c.chunk_id for c in ans.retrieved][0] == ids[2] and len(ans.retrieved) == 2
     assert ans.retrieved[0].rerank_score > ans.retrieved[1].rerank_score
+    # What the reranker chose from is kept too: all four, in retrieval order, unscored.
+    assert [c.chunk_id for c in ans.candidates] == [c.chunk_id for c in plain_ans.retrieved]
+    assert len(ans.candidates) == 4 and all(c.rerank_score is None for c in ans.candidates)
+    assert {c.chunk_id for c in ans.retrieved} < {c.chunk_id for c in ans.candidates}
+    # Without a reranker the two lists are the same.
+    assert plain_ans.candidates == plain_ans.retrieved
     # Citations number the chunks the model saw: [3] no longer exists.
     assert [(c.n, c.chunk_id) for c in ans.citations] == [
         (1, ans.retrieved[0].chunk_id),
@@ -627,6 +633,51 @@ async def test_spend_before_a_failure_is_still_recorded(pool, workspace):
         )
     async with workspace_tx(pool, workspace.id) as conn:
         assert await conn.fetchval("select count(*) from usage_log") == 1
+
+
+async def test_retrieval_survives_a_generation_failure_for_whoever_wants_to_score_it(
+    pool, workspace
+):
+    spec = make_spec(
+        retriever=RetrieverSpec(top_k=4),
+        reranker=RerankerSpec(provider="fake", model="fake-rr", top_n=2),
+    )
+    ids = await seed_chunks(pool, workspace.id, spec, RERANK_TEXTS)
+    config_id = await _config(pool, workspace.id, spec)
+    with pytest.raises(ProviderError) as caught:
+        await answer(
+            pool,
+            workspace.id,
+            "battery warranty",
+            spec,
+            config_id=config_id,
+            llm=FailingLLM(),
+            log=False,
+        )
+    candidates, given = retrieval_before_failure(caught.value)
+    assert len(candidates) == 4 and [c.chunk_id for c in given][0] == ids[2] and len(given) == 2
+    # A failure before retrieval finished carries nothing.
+    assert retrieval_before_failure(ProviderError("embedding failed")) is None
+
+
+async def test_usage_kind_records_eval_spend_without_a_query_log(pool, workspace):
+    spec = make_spec()
+    await seed_chunks(pool, workspace.id, spec, TEXTS)
+    config_id = await _config(pool, workspace.id, spec)
+    await answer(
+        pool,
+        workspace.id,
+        "battery warranty",
+        spec,
+        config_id=config_id,
+        llm=FakeLLM(),
+        log=False,
+        usage_kind="eval_answer",
+    )
+    async with workspace_tx(pool, workspace.id) as conn:
+        rows = await conn.fetch("select kind, config_id from usage_log")
+        assert await conn.fetchval("select count(*) from query_logs") == 0
+    assert [r["kind"] for r in rows] == ["eval_answer", "eval_answer"]
 
 
 @pytest.mark.parametrize(

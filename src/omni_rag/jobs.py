@@ -88,18 +88,24 @@ async def mark_succeeded(pool: asyncpg.Pool, workspace_id: UUID, job_id: UUID) -
 
 
 async def mark_failed_attempt(
-    pool: asyncpg.Pool, workspace_id: UUID, job_id: UUID, error: str
+    pool: asyncpg.Pool, workspace_id: UUID, job_id: UUID, error: str, *, count: bool = True
 ) -> bool:
     """Record a failed attempt of a running job. Returns False when it went back
     to `queued` for a retry, True when it will not run again (attempts exhausted,
-    or the job was no longer running and so is left as it is)."""
+    or the job was no longer running and so is left as it is).
+
+    `count=False` gives the attempt back: a long job that was cut off after
+    making progress has not used up one of its tries, so it goes back to
+    `queued` whatever its attempt number."""
     async with workspace_tx(pool, workspace_id) as conn:
         status: str | None = await conn.fetchval(
             "update jobs set error = $2, finished_at = now(),"
-            " status = case when attempts >= max_attempts then 'failed' else 'queued' end"
+            " attempts = attempts - (case when $3 then 0 else 1 end),"
+            " status = case when $3 and attempts >= max_attempts then 'failed' else 'queued' end"
             " where id = $1 and status = 'running' returning status",
             job_id,
             error[:MAX_ERROR_CHARS],
+            count,
         )
         if status is None:
             status = await conn.fetchval("select status from jobs where id = $1", job_id)

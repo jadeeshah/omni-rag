@@ -4,6 +4,11 @@ The job row and the run row move together: the run is `queued` while its job
 waits (or waits to retry), `running` while a worker has it, and ends `succeeded`
 with its summary or `failed` with the job's error. A run can always be resumed:
 results are stored per case, and finished cases are never paid for twice.
+
+Eval runs are long. They get their own job timeout, and an attempt that was cut
+off after scoring at least one new case does not use up one of the job's tries:
+a large run that keeps making progress is never failed for running out of
+attempts. Only an attempt that got nowhere counts.
 """
 
 import asyncio
@@ -16,13 +21,24 @@ import asyncpg
 from arq import Retry
 
 from omni_rag.db import workspace_tx
-from omni_rag.evals.runner import EVAL_RUN_JOB_KIND, NotFound, run_eval
+from omni_rag.evals.runner import (
+    EVAL_RUN_JOB_KIND,
+    NotFound,
+    RunFailed,
+    public_error,
+    run_eval,
+)
 from omni_rag.generation.errors import ProviderNotConfigured
 from omni_rag.jobs import fail_job, mark_failed_attempt, mark_succeeded, start_attempt
+from omni_rag.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
 EVAL_RUN_TASK = "eval_run_task"
+# How long one attempt of an eval run may take (setting `eval_run_timeout_seconds`).
+EVAL_RUN_TIMEOUT_SECONDS = int(getattr(get_settings(), "eval_run_timeout_seconds", 7200))
+# A `running` job older than this has no worker any more: past the timeout, with a margin.
+EVAL_RUN_RUNNING_STALE_AFTER = timedelta(seconds=EVAL_RUN_TIMEOUT_SECONDS + 120)
 # A queued run job older than this was lost on its way to the queue, or is a
 # cancelled attempt waiting to be picked up again. Longer than the task's longest
 # retry backoff (300 s), so a job waiting for its retry is left alone.
@@ -53,7 +69,9 @@ async def enqueue_eval_run(
     try:
         await redis.enqueue_job(EVAL_RUN_TASK, str(job_id), str(workspace_id), _job_id=str(job_id))
     except Exception as exc:
-        error = f"could not be queued: {type(exc).__name__}: {exc}"
+        logger.warning("eval run %s could not be queued", run_id, exc_info=exc)
+        # The class only: a queue error can name hosts, and job errors are returned.
+        error = f"could not be queued: {type(exc).__name__}"
         await fail_job(pool, workspace_id, job_id, error)
         await set_run_status(pool, workspace_id, run_id, "failed", "the job queue was unavailable")
         raise RuntimeError("job queue unavailable") from exc
@@ -63,17 +81,50 @@ def _backoff_seconds(attempt: int) -> int:
     return int(min(5 * 2 ** max(attempt - 1, 0), 300))
 
 
-async def _run_id(pool: asyncpg.Pool, workspace_id: UUID, job_id: UUID) -> UUID:
+async def _job(pool: asyncpg.Pool, workspace_id: UUID, job_id: UUID) -> tuple[UUID, int]:
+    """(run id, max attempts) of an eval-run job."""
     async with workspace_tx(pool, workspace_id) as conn:
-        value = await conn.fetchval("select payload->>'run_id' from jobs where id = $1", job_id)
-    if value is None:
+        row = await conn.fetchrow(
+            "select payload->>'run_id' as run_id, max_attempts from jobs where id = $1", job_id
+        )
+    if row is None or row["run_id"] is None:
         raise LookupError(f"job {job_id} not found in workspace {workspace_id}")
-    return UUID(value)
+    return UUID(row["run_id"]), int(row["max_attempts"])
 
 
-async def _attempt_failed(pool: asyncpg.Pool, ws: UUID, job: UUID, run: UUID, error: str) -> bool:
-    """Record a failed attempt on job and run. True when it will not run again."""
-    final = await mark_failed_attempt(pool, ws, job, error)
+async def _scored(pool: asyncpg.Pool, workspace_id: UUID, run_id: UUID) -> tuple[int, int]:
+    """(cases answered, judge calls still failed): what an attempt can move."""
+    async with workspace_tx(pool, workspace_id) as conn:
+        row = await conn.fetchrow(
+            "select count(*) filter (where error is null) as answered,"
+            " coalesce(sum((select count(*) from jsonb_each(scores_json->'judge') j"
+            "  where j.value ? 'error')) filter (where error is null), 0) as unjudged"
+            " from eval_results where run_id = $1",
+            run_id,
+        )
+    return int(row["answered"]), int(row["unjudged"])
+
+
+def _progressed(before: tuple[int, int], after: tuple[int, int]) -> bool:
+    return after[0] > before[0] or after[1] < before[1]
+
+
+async def _attempt_failed(
+    pool: asyncpg.Pool,
+    ws: UUID,
+    job: UUID,
+    run: UUID,
+    error: str,
+    *,
+    before: tuple[int, int] | None = None,
+) -> bool:
+    """Record a failed attempt on job and run. True when it will not run again.
+    With `before` (what was scored when the attempt began), an attempt that
+    scored something new is not counted against the job's attempts."""
+    count = True
+    if before is not None:
+        count = not _progressed(before, await _scored(pool, ws, run))
+    final = await mark_failed_attempt(pool, ws, job, error, count=count)
     await set_run_status(pool, ws, run, "failed" if final else "queued", error)
     return final
 
@@ -86,7 +137,8 @@ async def eval_run_task(ctx: dict[str, Any], job_id: str, workspace_id: str) -> 
     attempt = await start_attempt(pool, ws, job)
     if attempt is None:
         return "skipped"  # duplicate delivery
-    run = await _run_id(pool, ws, job)
+    run, max_attempts = await _job(pool, ws, job)
+    before = await _scored(pool, ws, run)
     try:
         # Tests inject model stand-ins; production resolves them from the config
         # and the run's judge spec.
@@ -98,25 +150,32 @@ async def eval_run_task(ctx: dict[str, Any], job_id: str, workspace_id: str) -> 
             llm=ctx.get("eval_llm"),
             embedder=ctx.get("eval_embedder"),
             reranker=ctx.get("eval_reranker"),
+            # While attempts remain, failed cases are left for the next one.
+            final_attempt=attempt >= max_attempts,
         )
+    except RunFailed as exc:
+        # The run wrote its own status, error and partial summary. Retrying the
+        # job as it is cannot help; POST /eval-runs/{id}/retry starts it again.
+        await fail_job(pool, ws, job, public_error(exc))
+        return "failed"
     except (ProviderNotConfigured, NotFound) as exc:
         # Retrying cannot help. Results already stored are kept.
-        error = f"{type(exc).__name__}: {exc}"
+        logger.warning("eval run %s cannot run: %s", run, exc)
+        error = public_error(exc)
         await fail_job(pool, ws, job, error)
         await set_run_status(pool, ws, run, "failed", error)
         return "failed"
     except Exception as exc:
-        final = await _attempt_failed(pool, ws, job, run, f"{type(exc).__name__}: {exc}")
+        logger.warning("eval run %s: attempt %s failed", run, attempt, exc_info=exc)
+        final = await _attempt_failed(pool, ws, job, run, public_error(exc), before=before)
         if not final:
             raise Retry(defer=_backoff_seconds(attempt)) from exc
         return "failed"
-    except BaseException:
+    except BaseException as exc:
         # Timed out or shutting down; the queue does not retry that. The attempt
         # is recorded and the job goes back to `queued` (or `failed` when out of
         # attempts); the sweeper re-queues it and the run resumes.
-        await asyncio.shield(
-            _attempt_failed(pool, ws, job, run, "cancelled: job timed out or worker shut down")
-        )
+        await asyncio.shield(_attempt_failed(pool, ws, job, run, public_error(exc), before=before))
         raise
     await mark_succeeded(pool, ws, job)
     return "succeeded"
@@ -128,7 +187,7 @@ async def sweep_eval_runs(
     workspace_id: UUID,
     *,
     queued_stale_after: timedelta = EVAL_RUN_QUEUED_STALE_AFTER,
-    running_stale_after: timedelta,
+    running_stale_after: timedelta = EVAL_RUN_RUNNING_STALE_AFTER,
 ) -> dict[str, int]:
     """Recover eval-run jobs the queue lost. A `running` job whose worker died
     becomes a failed attempt; a stale `queued` job is put back on the queue (safe

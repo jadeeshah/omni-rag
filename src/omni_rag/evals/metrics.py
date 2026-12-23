@@ -9,10 +9,18 @@ it comes from the same document and holds enough of the passage:
 
 Tokens come from the eval generator's normaliser (NFC, casefolded, words of
 letters, digits and their combining marks; character bigrams for scripts
-written without spaces), after joining words hyphenated across a line break.
-Function words are left out of the count, so a chunk cannot hit on "the", "of"
-and "and". The count is a multiset: a passage that says a word twice needs it
-twice. Order is ignored, which is what lets differently parsed text match.
+written without spaces). Function words are left out of the count, so a chunk
+cannot hit on "the", "of" and "and". The count is a multiset: a passage that
+says a word twice needs it twice. Order is ignored, which is what lets
+differently parsed text match.
+
+Hyphens inside a word are read both ways. One parser keeps "well-\\nknown" as
+it was printed, another rejoins it to "wellknown" or "well-known", and nothing
+here can tell a line-broken word ("infor-\\nmation") from a compound. So each
+side is tokenised twice, with such hyphens as a break ("well", "known") and as
+a join ("wellknown"); a chunk offers both forms, and a passage matches in
+whichever form does better. "well-known", "well-\\nknown" and "wellknown" all
+match one another, and "2019" is still found in "2019-2020".
 
 A chunk hits when `score >= threshold` (0.5 by default: the chunk holds at
 least half of the passage). Two cases follow from that:
@@ -21,13 +29,22 @@ least half of the passage). Two cases follow from that:
   holds at least half of it; with chunk overlap that is often both. When the
   split leaves each side just under half, no single chunk hits and `recall@k`
   stays 0 for it. `coverage@k` reports that case separately: the evidence
-  counts as covered when the top-k chunks of its document *together* hold at
-  least `COVERAGE_THRESHOLD` of the passage.
+  counts as covered when chunks among the top k that are *adjacent in the
+  document*, read as one stretch of text, hold at least `COVERAGE_THRESHOLD`
+  of the passage. Adjacent means consecutive `Retrieved.ordinal` values in the
+  same document; text the chunks share through overlap is counted once (from
+  `char_start`/`char_end` when given, else by finding the repeated text).
+  Words scattered over unrelated chunks earn nothing. A chunk with no
+  `ordinal` cannot be placed, so it only counts through its own hits: without
+  ordinals `coverage@k` equals `recall@k`.
 * A short passage ("every Tuesday", "ZX-4417": `SHORT_PASSAGE_TOKENS` content
   tokens or fewer) is a quote, not a region. Half of two words is one word,
   which would hit by accident, so a short passage hits only when its whole
   token sequence appears in the chunk in order; its score is 1.0 or 0.0 and
-  the threshold does not apply.
+  the threshold does not apply. The same rule holds for coverage: the sequence
+  must appear in order in the joined text of adjacent chunks. For this check a
+  spaceless script is compared character by character, so a passage of a
+  single CJK character is found wherever that character occurs.
 """
 
 import math
@@ -49,7 +66,13 @@ DEFAULT_THRESHOLD_CANDIDATES = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 _SHORT_FUNCTION_WORDS = frozenset(
     "a an of to in on at by is it be as or if so we he me my no do up us am".split()
 )
-_LINE_HYPHEN = re.compile(r"(?<=\w)-[ \t]*\r?\n\s*(?=\w)")
+# A hyphen between two word characters, with or without a line break after it.
+_WORD_HYPHEN = re.compile(r"(?<=\w)[-\u2010\u2011](?:[ \t]*\r?\n\s*)?(?=\w)")
+# A soft hyphen only marks where a word may break: it is never a separator.
+_SOFT_HYPHEN = re.compile("\u00ad(?:[ \\t]*\\r?\\n\\s*)?")
+# Without offsets, text repeated at a chunk boundary counts as overlap only
+# when it is at least this long; shorter repeats are coincidence.
+_MIN_TEXT_OVERLAP = 8
 
 
 @dataclass(frozen=True)
@@ -64,6 +87,11 @@ class Retrieved:
     chunk_id: UUID
     document_id: UUID
     text: str
+    # Position in the document, for `coverage@k`. `ordinal` is the chunk's index
+    # within its document; the offsets say where `text` sits in the parsed text.
+    ordinal: int | None = None
+    char_start: int | None = None
+    char_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -83,16 +111,27 @@ class ThresholdReport:
     rows: list[ThresholdRow]
 
 
-def match_tokens(text: str) -> list[str]:
-    """Every token of `text`, in order: words, or bigrams for spaceless scripts."""
+def _tokens(text: str, *, joined: bool = False, unigrams: bool = False) -> list[str]:
+    """Tokens of `text` in order. `joined` reads a hyphen inside a word as a
+    join instead of a break; `unigrams` emits spaceless scripts one character
+    at a time instead of as bigrams."""
+    text = _WORD_HYPHEN.sub("" if joined else " ", _SOFT_HYPHEN.sub("", text))
     tokens: list[str] = []
-    for word in words(_LINE_HYPHEN.sub("", text)):
+    for word in words(text):
         for run in SCRIPT_RUN.findall(word):
-            if IS_SPACELESS.match(run):
-                tokens.extend(run[i : i + 2] for i in range(max(len(run) - 1, 1)))
-            else:
+            if not IS_SPACELESS.match(run):
                 tokens.append(run)
+            elif unigrams:
+                tokens.extend(run)
+            else:
+                tokens.extend(run[i : i + 2] for i in range(max(len(run) - 1, 1)))
     return tokens
+
+
+def match_tokens(text: str) -> list[str]:
+    """Every token of `text`, in order: words (a hyphenated word as its parts),
+    or bigrams for spaceless scripts."""
+    return _tokens(text)
 
 
 def _is_content(token: str) -> bool:
@@ -110,57 +149,127 @@ def _contains_sequence(haystack: Sequence[str], needle: Sequence[str]) -> bool:
     )
 
 
+def _forms(text: str, *, unigrams: bool = False) -> list[list[str]]:
+    """The token list with word hyphens as breaks and, when it differs, as joins."""
+    split = _tokens(text, unigrams=unigrams)
+    if not (_WORD_HYPHEN.search(text) or _SOFT_HYPHEN.search(text)):
+        return [split]
+    joined = _tokens(text, joined=True, unigrams=unigrams)
+    return [split] if joined == split else [split, joined]
+
+
+class _Chunk:
+    """A stretch of retrieved text, tokenised once."""
+
+    def __init__(self, text: str) -> None:
+        counts: Counter[str] = Counter()
+        for form in _forms(text):
+            counts |= Counter(form)  # a hyphenated word is present in both forms
+        self.counts = counts
+        self.sequences = _forms(text, unigrams=True)
+
+
 class _Passage:
     """An evidence passage, tokenised once."""
 
     def __init__(self, passage: str) -> None:
-        self.tokens = match_tokens(passage)
-        self.content = Counter(t for t in self.tokens if _is_content(t))
-        self.n_content = sum(self.content.values())
+        forms = _forms(passage)
+        self.tokens = forms[0]
+        self.variants = [Counter(t for t in form if _is_content(t)) for form in forms]
+        self.n_content = sum(self.variants[0].values())
         self.short = self.n_content <= SHORT_PASSAGE_TOKENS
+        self.sequences = _forms(passage, unigrams=True)
 
-    def score(self, chunk_tokens: Sequence[str], chunk_counts: Counter[str]) -> float:
+    def score(self, chunk: _Chunk) -> float:
         if not self.tokens:
             return 0.0
         if self.short:
-            return 1.0 if _contains_sequence(chunk_tokens, self.tokens) else 0.0
-        return self.contained(chunk_counts)
+            found = any(
+                _contains_sequence(haystack, needle)
+                for needle in self.sequences
+                for haystack in chunk.sequences
+            )
+            return 1.0 if found else 0.0
+        return self.contained(chunk.counts)
 
     def contained(self, counts: Counter[str]) -> float:
-        """Share of the passage's content tokens present in `counts` (multiset)."""
-        if self.n_content == 0:
-            return 0.0
-        return sum(min(n, counts[t]) for t, n in self.content.items()) / self.n_content
+        """Share of the passage's content tokens present in `counts` (multiset),
+        in whichever reading of its hyphens fits better."""
+        best = 0.0
+        for need in self.variants:
+            total = sum(need.values())
+            if total:
+                best = max(best, sum(min(n, counts[t]) for t, n in need.items()) / total)
+        return best
 
-    def all_tokens_in(self, counts: Counter[str]) -> bool:
-        need = Counter(self.tokens)
-        return bool(need) and all(counts[t] >= n for t, n in need.items())
+    def covered_by(self, chunk: _Chunk) -> bool:
+        """Whether a stretch of adjacent chunks, read as one text, holds the passage."""
+        if self.short:
+            return self.score(chunk) == 1.0
+        return self.contained(chunk.counts) >= COVERAGE_THRESHOLD
+
+
+def _join_adjacent(run: Sequence[Retrieved]) -> str:
+    """Text of consecutive chunks as one stretch, with their overlap kept once."""
+    text = run[0].text
+    end = run[0].char_end
+    for chunk in run[1:]:
+        if end is not None and chunk.char_start is not None and chunk.char_end is not None:
+            overlap = end - chunk.char_start
+            # A gap between chunks is whitespace the chunker trimmed.
+            text += chunk.text[overlap:] if overlap >= 0 else " " + chunk.text
+            end = max(end, chunk.char_end)
+            continue
+        end = None
+        limit = min(len(text), len(chunk.text))
+        shared = next(
+            (n for n in range(limit, _MIN_TEXT_OVERLAP - 1, -1) if text.endswith(chunk.text[:n])),
+            0,
+        )
+        text += chunk.text[shared:] if shared else " " + chunk.text
+    return text
+
+
+def _adjacent_runs(retrieved: Sequence[Retrieved], k: int, document_id: UUID) -> list[list[int]]:
+    """Indices of the top-k chunks of one document, grouped into stretches of
+    two or more consecutive ordinals. Chunks without an ordinal are left out."""
+    placed: dict[int, int] = {}
+    for i, chunk in enumerate(retrieved[:k]):
+        if chunk.document_id == document_id and chunk.ordinal is not None:
+            placed.setdefault(chunk.ordinal, i)
+    runs: list[list[int]] = []
+    current: list[int] = []
+    previous: int | None = None
+    for ordinal in sorted(placed):
+        if previous is not None and ordinal != previous + 1:
+            runs.append(current)
+            current = []
+        current.append(placed[ordinal])
+        previous = ordinal
+    runs.append(current)
+    return [run for run in runs if len(run) >= 2]
 
 
 def match_score(evidence: Evidence, retrieved: Retrieved) -> float:
     """How much of the evidence passage the chunk holds, 0.0 to 1.0. See the module docstring."""
     if evidence.document_id != retrieved.document_id:
         return 0.0
-    tokens = match_tokens(retrieved.text)
-    return _Passage(evidence.passage).score(tokens, Counter(tokens))
+    return _Passage(evidence.passage).score(_Chunk(retrieved.text))
 
 
 def _score_matrix(
     evidence: Sequence[Evidence], retrieved: Sequence[Retrieved]
-) -> tuple[list[_Passage], list[list[str]], list[Counter[str]], list[list[float]]]:
+) -> tuple[list[_Passage], list[list[float]]]:
     passages = [_Passage(e.passage) for e in evidence]
-    chunk_tokens = [match_tokens(r.text) for r in retrieved]
-    chunk_counts = [Counter(t) for t in chunk_tokens]
+    chunks = [_Chunk(r.text) for r in retrieved]
     scores = [
         [
-            passages[j].score(chunk_tokens[i], chunk_counts[i])
-            if evidence[j].document_id == chunk.document_id
-            else 0.0
+            passages[j].score(chunks[i]) if evidence[j].document_id == chunk.document_id else 0.0
             for j in range(len(evidence))
         ]
         for i, chunk in enumerate(retrieved)
     ]
-    return passages, chunk_tokens, chunk_counts, scores
+    return passages, scores
 
 
 def evidence_hits(
@@ -170,7 +279,7 @@ def evidence_hits(
     threshold: float = DEFAULT_MATCH_THRESHOLD,
 ) -> list[list[int]]:
     """One entry per retrieved rank: the indices of the evidence items that chunk hits."""
-    _, _, _, scores = _score_matrix(evidence, retrieved)
+    _, scores = _score_matrix(evidence, retrieved)
     return [[j for j, s in enumerate(row) if s > 0.0 and s >= threshold] for row in scores]
 
 
@@ -180,24 +289,32 @@ def retrieval_scores(
     *,
     ks: Sequence[int] = (1, 3, 5, 10),
     threshold: float = DEFAULT_MATCH_THRESHOLD,
+    max_k: int | None = None,
 ) -> dict[str, float]:
     """Metrics for one case. `{}` when the case has no evidence (nothing to find).
 
     * `recall@k`: share of evidence items hit by at least one of the top k chunks.
     * `hit@k`: 1.0 when any evidence item is hit in the top k.
-    * `coverage@k`: share of evidence items held by the top k chunks of their
-      document taken together (a passage split across chunks counts here).
+    * `coverage@k`: share of evidence items that are hit, or held by adjacent
+      chunks among the top k read as one text (a passage split at a chunk
+      boundary counts here). Needs `Retrieved.ordinal`; see the module docstring.
     * `ndcg@k`: each evidence item earns gain once, at the first rank that hits
       it. The ideal ranking finds one item per rank from the top, and the
       value is capped at 1.0 (one chunk can hold two items).
     * `mrr`: reciprocal rank of the first chunk that hits anything, over the
       whole list; 0.0 when none does.
+
+    `max_k` is the most chunks the config could have supplied (its `top_k`, or
+    the reranker's `top_n`). The @k keys for any larger k are left out: with
+    five chunks on offer, "recall@10" would only be recall@5 under another name.
     """
     if not evidence:
         return {}
     if any(k < 1 for k in ks):
         raise ValueError("every k must be at least 1")
-    passages, _, chunk_counts, score_rows = _score_matrix(evidence, retrieved)
+    if max_k is not None:
+        ks = [k for k in ks if k <= max_k]
+    passages, score_rows = _score_matrix(evidence, retrieved)
     hits = [[j for j, s in enumerate(row) if s > 0.0 and s >= threshold] for row in score_rows]
     n = len(evidence)
 
@@ -205,6 +322,14 @@ def retrieval_scores(
     for rank, row in enumerate(hits, start=1):
         for j in row:
             first_hit_rank.setdefault(j, rank)
+
+    joined: dict[tuple[int, ...], _Chunk] = {}  # adjacent chunks read as one text
+
+    def stretch(run: list[int]) -> _Chunk:
+        key = tuple(run)
+        if key not in joined:
+            joined[key] = _Chunk(_join_adjacent([retrieved[i] for i in run]))
+        return joined[key]
 
     out: dict[str, float] = {}
     for k in ks:
@@ -220,16 +345,11 @@ def retrieval_scores(
         for j, item in enumerate(evidence):
             if first_hit_rank.get(j, k + 1) <= k:
                 covered += 1
-                continue
-            union: Counter[str] = Counter()
-            for i in range(min(k, len(retrieved))):
-                if retrieved[i].document_id == item.document_id:
-                    union.update(chunk_counts[i])
-            passage = passages[j]
-            if passage.short:
-                covered += passage.all_tokens_in(union)
-            else:
-                covered += passage.contained(union) >= COVERAGE_THRESHOLD
+            elif any(
+                passages[j].covered_by(stretch(run))
+                for run in _adjacent_runs(retrieved, k, item.document_id)
+            ):
+                covered += 1
         out[f"coverage@{k}"] = covered / n
 
     first = min(first_hit_rank.values(), default=0)

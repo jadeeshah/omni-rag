@@ -14,8 +14,11 @@ from omni_rag.api.deps import Auth, Pool, not_found, record
 from omni_rag.db import workspace_tx
 from omni_rag.evals.compare import (
     default_flip_metrics,
+    flip_direction,
     flipped_cases,
+    mismatches,
     paired_differences,
+    unlabelled_metrics,
     values_by_case,
 )
 from omni_rag.evals.judges import get_judge
@@ -26,7 +29,9 @@ from omni_rag.evals.runner import (
     RunParams,
     RunRejected,
     create_run,
+    cutoffs,
     resolve_stages,
+    restart_run,
     summarise,
 )
 from omni_rag.evals.stats import agreement
@@ -42,7 +47,7 @@ logger = logging.getLogger(__name__)
 RUN_COLUMNS = (
     "r.id, r.config_id, c.name as config_name, r.eval_set_id, s.name as eval_set_name,"
     " s.version as eval_set_version, r.status, r.error, r.job_id, r.total_cases,"
-    " r.params_json, r.summary_json, r.created_at, r.started_at, r.finished_at"
+    " r.params_json, r.summary_json, r.corpus_json, r.created_at, r.started_at, r.finished_at"
 )
 RUN_FROM = (
     " from eval_runs r join pipeline_configs c on c.id = r.config_id"
@@ -88,6 +93,8 @@ def _run(row: Any) -> dict[str, Any]:
     out["params"] = json.loads(out.pop("params_json"))
     summary = out.pop("summary_json")
     out["summary"] = json.loads(summary) if summary else None
+    corpus = out.pop("corpus_json")
+    out["corpus"] = json.loads(corpus) if corpus else None
     return out
 
 
@@ -115,6 +122,12 @@ async def start_run(body: RunCreate, request: Request, auth: Auth, pool: Pool) -
     try:
         # Fail now, not in the worker, when the server lacks a provider or store.
         spec = await load_spec(pool, auth.workspace_id, body.config_id)
+        cut = cutoffs(spec, params.ks)
+        if not cut.ks:
+            raise _unprocessable(
+                f"no requested k fits: this config gives the model {cut.context_size} chunks,"
+                f" and every k in {params.ks} is larger"
+            )
         resolve_stages(spec, pool)
         get_judge(params.judge)
         run_id, job_id = await create_run(
@@ -135,7 +148,8 @@ async def start_run(body: RunCreate, request: Request, auth: Auth, pool: Pool) -
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "job queue is unavailable; try again"
         ) from exc
-    return {"id": run_id, "job_id": job_id, "status": "queued"}
+    # A k larger than the context would only repeat a smaller one, so it is dropped.
+    return {"id": run_id, "job_id": job_id, "status": "queued", **cut.as_json()}
 
 
 @router.get("")
@@ -164,11 +178,21 @@ async def list_runs(
 # Declared before /{run_id} so "compare" and "diff" are not read as run ids.
 @router.get("/compare")
 async def compare_runs(
-    auth: Auth, pool: Pool, ids: Annotated[str, Query(min_length=1, max_length=400)]
+    auth: Auth,
+    pool: Pool,
+    ids: Annotated[str, Query(min_length=1, max_length=400)],
+    allow_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Finished runs on the same eval set, side by side. The first id is the
     baseline: every other run is compared with it case by case, and a difference
-    whose 95% interval includes zero is labelled "no measurable change"."""
+    whose 95% interval includes zero is labelled "no measurable change".
+
+    Runs that did not measure the same thing (another corpus, evidence-match
+    threshold or judge) are refused with 422. `allow_mismatch=true` compares
+    them anyway: the differences are listed under `warnings` and the metrics
+    they spoil are labelled "not_comparable". A metric with a value in only one
+    of two runs for some case is "not_comparable" as well, with the dropped
+    pairs counted."""
     try:
         run_ids = [UUID(part.strip()) for part in ids.split(",") if part.strip()]
     except ValueError:
@@ -177,8 +201,20 @@ async def compare_runs(
         raise _unprocessable("give between 2 and 6 different run ids")
     async with workspace_tx(pool, auth.workspace_id) as conn:
         runs = [await _get_run(conn, run_id) for run_id in run_ids]
-        _comparable(runs)
-        values = [values_by_case(await _results(conn, run_id)) for run_id in run_ids]
+        warnings = _comparable(runs, allow_mismatch)
+        rows = [{r["case_id"]: r for r in await _results(conn, run_id)} for run_id in run_ids]
+    values = [values_by_case(list(r.values())) for r in rows]
+    differences = []
+    for i in range(1, len(runs)):
+        metrics = {m for v in values[i].values() for m in v}
+        found = paired_differences(
+            values[0],
+            values[i],
+            baseline_rows=rows[0],
+            other_rows=rows[i],
+            unlabelled=unlabelled_metrics(warnings[i - 1], metrics),
+        )
+        differences.append({"run_id": run_ids[i], "warnings": warnings[i - 1], **found})
     return {
         "eval_set": {
             "id": runs[0]["eval_set_id"],
@@ -187,14 +223,14 @@ async def compare_runs(
         },
         "baseline": run_ids[0],
         "runs": runs,
-        "differences": [
-            {"run_id": run_id, "metrics": paired_differences(values[0], other)}
-            for run_id, other in zip(run_ids[1:], values[1:], strict=True)
-        ],
+        "differences": differences,
     }
 
 
-def _comparable(runs: list[dict[str, Any]]) -> None:
+def _comparable(runs: list[dict[str, Any]], allow_mismatch: bool) -> list[list[dict[str, str]]]:
+    """422 unless the runs can be compared. Returns, for each run after the
+    first, how it differs from the baseline in what it measured (empty unless
+    `allow_mismatch`)."""
     unfinished = [str(r["id"]) for r in runs if r["status"] != "succeeded"]
     if unfinished:
         raise _unprocessable(f"only finished runs can be compared; not finished: {unfinished}")
@@ -202,6 +238,15 @@ def _comparable(runs: list[dict[str, Any]]) -> None:
         raise _unprocessable(
             "runs can only be compared on the same eval set version; these used different ones"
         )
+    found = [mismatches(runs[0], other) for other in runs[1:]]
+    if any(found) and not allow_mismatch:
+        what = sorted({m["what"] for per_run in found for m in per_run})
+        raise _unprocessable(
+            f"these runs did not measure the same thing: they differ in {', '.join(what)}."
+            " Pass allow_mismatch=true to compare anyway; the affected metrics are then"
+            " not labelled."
+        )
+    return found
 
 
 @router.get("/diff")
@@ -213,15 +258,18 @@ async def diff_runs(
     metric: Annotated[
         str | None, Query(pattern=r"^(faithfulness|correctness|hit@\d{1,3})$")
     ] = None,
+    allow_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Cases whose verdict flipped between run `a` and run `b`, with both answers
     and both sets of retrieved chunks. Without `metric`: faithfulness,
-    correctness, and hit@k for the largest k both runs measured."""
+    correctness, and hit@k for the largest k both runs measured. A case one run
+    passed and the other could not answer at all is listed too, with `null` on
+    the side that failed. The same comparability rules as `compare` apply."""
     if a == b:
         raise _unprocessable("a and b must be different runs")
     async with workspace_tx(pool, auth.workspace_id) as conn:
         run_a, run_b = await _get_run(conn, a), await _get_run(conn, b)
-        _comparable([run_a, run_b])
+        [warnings] = _comparable([run_a, run_b], allow_mismatch)
         rows_a, rows_b = await _results(conn, a), await _results(conn, b)
         metrics = [metric] if metric else default_flip_metrics(rows_a, rows_b)
         flips = flipped_cases(rows_a, rows_b, metrics)
@@ -236,14 +284,14 @@ async def diff_runs(
                 [case_id for case_id, _ in flips],
             )
         }
-    regressions = sum(1 for _, f in flips if any(v["a"] and not v["b"] for v in f.values()))
-    improvements = sum(1 for _, f in flips if any(v["b"] and not v["a"] for v in f.values()))
+    directions = [flip_direction(f) for _, f in flips]
     return {
         "a": a,
         "b": b,
         "metrics": metrics,
-        "improved": improvements,
-        "regressed": regressions,
+        "warnings": warnings,
+        "improved": sum(1 for improved, _ in directions if improved),
+        "regressed": sum(1 for _, regressed in directions if regressed),
         "cases": [
             {
                 "case_id": case_id,
@@ -263,7 +311,12 @@ async def diff_runs(
 async def _chunk_texts(conn: asyncpg.Connection, rows: list[Any]) -> dict[str, dict[str, Any]]:
     """Text and source of every chunk the given results retrieved. Chunks are
     immutable; one that is gone (its document was deleted) is simply absent."""
-    ids = {UUID(item["chunk_id"]) for row in rows for item in json.loads(row["retrieved_json"])}
+    ids = {
+        UUID(item["chunk_id"])
+        for row in rows
+        for column in ("retrieved_json", "candidates_json")
+        for item in json.loads(row[column])
+    }
     if not ids:
         return {}
     found = await conn.fetch(
@@ -300,6 +353,11 @@ def _result(row: Any, chunks: dict[str, dict[str, Any]]) -> dict[str, Any]:
             item | chunks.get(item["chunk_id"], {"text": None})
             for item in json.loads(row["retrieved_json"])
         ],
+        # What retrieval returned before any reranker chose from it.
+        "candidates": [
+            item | chunks.get(item["chunk_id"], {"text": None})
+            for item in json.loads(row["candidates_json"])
+        ],
         "citations": json.loads(row["citations_json"]),
         "latency_ms": row["latency_ms"],
         "stage_latency_ms": json.loads(row["stage_latency_json"]),
@@ -329,9 +387,43 @@ async def get_run(run_id: UUID, auth: Auth, pool: Pool) -> dict[str, Any]:
         "total": run["total_cases"],
     }
     run["summary_final"] = run["summary"] is not None
+    run["retryable"] = run["status"] == "failed"
     if partial:
         run["summary"] = summarise(partial, total=run["total_cases"])
     return run
+
+
+@router.post("/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_run(run_id: UUID, request: Request, auth: Auth, pool: Pool) -> dict[str, Any]:
+    """Queue a failed run again. Cases already answered and judged are kept;
+    only the failed and unjudged ones are done again. If the corpus is no longer
+    the one the run started with, its results (and any labels on them) are
+    deleted and it starts from the first case: `restarted_from_scratch` says so.
+    409 when the run is not failed or the index is not ready."""
+    redis = request.app.state.redis
+    if redis is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "job queue is not configured")
+    try:
+        job_id, from_scratch = await restart_run(pool, auth.workspace_id, run_id)
+    except NotFound as exc:
+        raise not_found(exc.what) from None
+    except RunRejected as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except (ProviderNotConfigured, VectorStoreUnavailable) as exc:
+        raise _unavailable(exc) from exc
+    try:
+        await enqueue_eval_run(pool, redis, auth.workspace_id, run_id, job_id)
+    except RuntimeError as exc:
+        logger.exception("could not enqueue eval run %s", run_id)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "job queue is unavailable; try again"
+        ) from exc
+    return {
+        "id": run_id,
+        "job_id": job_id,
+        "status": "queued",
+        "restarted_from_scratch": from_scratch,
+    }
 
 
 @router.get("/{run_id}/results")
@@ -432,27 +524,29 @@ async def put_label(
 @router.get("/{run_id}/judge-agreement")
 async def judge_agreement(run_id: UUID, auth: Auth, pool: Pool) -> dict[str, Any]:
     """How well the judge's pass/fail verdicts match the hand labels, per
-    metric, over the answers that have both."""
+    metric, over the answers the judge actually judged. A verdict a rule made
+    without the judge (a refused answerable question scores correctness 0) says
+    nothing about the judge, so such labels are counted apart."""
     async with workspace_tx(pool, auth.workspace_id) as conn:
         await _get_run(conn, run_id)
         rows = await conn.fetch(
-            "select l.metric, l.passed as human, er.scores_json->'passed'->>l.metric as judge"
+            "select l.metric, l.passed as human, er.scores_json->'passed'->>l.metric as judge,"
+            " coalesce(er.scores_json->'judge'->l.metric->>'judged', 'false') = 'true' as judged"
             " from judge_labels l join eval_results er"
             " on er.run_id = l.run_id and er.case_id = l.case_id where l.run_id = $1",
             run_id,
         )
     out: dict[str, Any] = {}
     for metric in JUDGED_METRICS:
-        pairs = [
-            (r["human"], r["judge"] == "true")
-            for r in rows
-            if r["metric"] == metric and r["judge"] is not None
-        ]
-        labelled = sum(1 for r in rows if r["metric"] == metric)
+        mine = [r for r in rows if r["metric"] == metric]
+        pairs = [(r["human"], r["judge"] == "true") for r in mine if r["judged"] and r["judge"]]
+        by_rule = sum(1 for r in mine if not r["judged"] and r["judge"] is not None)
         entry: dict[str, Any] = {
             "n": len(pairs),
-            # Labelled answers the judge gave no verdict on (it failed, or was not asked).
-            "labels_without_verdict": labelled - len(pairs),
+            # Labelled answers whose verdict a rule made, not the judge: left out.
+            "excluded_not_judged": by_rule,
+            # Labelled answers with no verdict at all (the judge call failed).
+            "labels_without_verdict": len(mine) - len(pairs) - by_rule,
             "agreement": None,
             "warning": None,
         }

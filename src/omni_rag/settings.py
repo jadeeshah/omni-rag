@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     qdrant_location: str | None = None
     qdrant_timeout_seconds: float = 10.0
 
+    # Eval runs cover a whole eval set, so they get a longer job timeout than ingestion.
+    eval_run_timeout_seconds: int = 7200
+
     langfuse_public_key: str | None = None
     langfuse_secret_key: str | None = None
     langfuse_host: str = "https://cloud.langfuse.com"

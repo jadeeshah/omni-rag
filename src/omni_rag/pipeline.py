@@ -62,6 +62,21 @@ class Answer:
     # the config has no transform or it fell back to the question.
     transformed_query: str | None = None
     trace: dict[str, object] = field(default_factory=dict, repr=False)
+    # What retrieval returned before the reranker chose from it. The same list as
+    # `retrieved` when the config has no reranker.
+    candidates: list[RetrievedChunk] = field(default_factory=list)
+
+
+def retrieval_before_failure(
+    exc: BaseException,
+) -> tuple[list[RetrievedChunk], list[RetrievedChunk]] | None:
+    """(candidates, chunks given to the model) when `answer()` raised after
+    retrieval had finished, else None. Lets an eval run still score retrieval
+    for a case whose generation failed."""
+    found: tuple[list[RetrievedChunk], list[RetrievedChunk]] | None = getattr(
+        exc, "_omni_retrieval", None
+    )
+    return found
 
 
 class InvalidQuestion(ValueError):
@@ -275,6 +290,7 @@ async def _run(
             keyword_ranks=[c.keyword_rank for c in chunks],
         )
 
+    candidates = list(chunks)  # what the reranker, if any, chooses from
     if reranker is None or spec.reranker is None or not chunks:
         with trace.span("rerank", skipped=True):
             pass
@@ -317,12 +333,17 @@ async def _run(
         else:
             nonce = new_nonce()  # delimits sources so document text cannot forge one
             # The model answers the original question, whatever the transform produced.
-            result = await generator.complete(
-                get_system_prompt(spec.generator.prompt_id, nonce),
-                build_user_prompt(question, chunks, nonce),
-                max_tokens=spec.generator.max_tokens,
-                temperature=spec.generator.temperature,
-            )
+            try:
+                result = await generator.complete(
+                    get_system_prompt(spec.generator.prompt_id, nonce),
+                    build_user_prompt(question, chunks, nonce),
+                    max_tokens=spec.generator.max_tokens,
+                    temperature=spec.generator.temperature,
+                )
+            except Exception as exc:
+                # Retrieval is done and is still worth scoring: see retrieval_before_failure.
+                exc._omni_retrieval = (candidates, chunks)  # type: ignore[attr-defined]
+                raise
             text = result.text
             input_tokens, output_tokens = result.input_tokens, result.output_tokens
             usage.append(
@@ -392,6 +413,7 @@ async def _run(
         query_log_id=query_log_id,
         transformed_query=transformed.output,
         trace=trace_json,
+        candidates=candidates,
     )
 
 

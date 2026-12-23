@@ -30,8 +30,21 @@ def ev(passage: str, doc: UUID = DOC) -> Evidence:
     return Evidence(document_id=doc, passage=passage)
 
 
-def ch(text: str, doc: UUID = DOC) -> Retrieved:
-    return Retrieved(chunk_id=uuid4(), document_id=doc, text=text)
+def ch(
+    text: str,
+    doc: UUID = DOC,
+    *,
+    ordinal: int | None = None,
+    start: int | None = None,
+) -> Retrieved:
+    return Retrieved(
+        chunk_id=uuid4(),
+        document_id=doc,
+        text=text,
+        ordinal=ordinal,
+        char_start=start,
+        char_end=None if start is None else start + len(text),
+    )
 
 
 # --- matching ------------------------------------------------------------------
@@ -78,7 +91,58 @@ def test_parser_differences_in_whitespace_case_and_hyphenation_still_match():
         "through the access por-\n  tal."
     )
     assert match_score(ev(passage), other_parser) == 1.0
-    assert match_tokens("exam-\nple state-of-the-art") == ["example", "state", "of", "the", "art"]
+    assert match_tokens("exam-\nple state-of-the-art") == [
+        "exam",
+        "ple",
+        "state",
+        "of",
+        "the",
+        "art",
+    ]
+
+
+HYPHEN_FORMS = ["well-known", "well-\nknown", "wellknown", "well\u2010known", "well\u00adknown"]
+
+
+@pytest.mark.parametrize("in_passage", HYPHEN_FORMS)
+@pytest.mark.parametrize("in_chunk", HYPHEN_FORMS)
+def test_a_hyphenated_word_matches_however_each_side_wrote_it(in_passage, in_chunk):
+    # Long passage: the word is one of several, and the passage must still score 1.0.
+    rest = "failure mode of the primary storage controller during scheduled maintenance"
+    long_passage = f"This is a {in_passage} {rest}"
+    long_chunk = f"Note. This is a {in_chunk} {rest} windows."
+    assert match_score(ev(long_passage), ch(long_chunk)) == 1.0
+    # Short passage: the quote rule, where the word is most of the quote.
+    assert match_score(ev(f"a {in_passage} issue"), ch(f"It is a {in_chunk} issue today.")) == 1.0
+
+
+def test_hyphen_handling_does_not_invent_matches():
+    assert match_score(ev("well-known"), ch("It is well understood and known to all.")) == 0.0
+    assert match_score(ev("wellknown"), ch("The well is known to be dry.")) == 0.0
+    # A number inside a range is still found, and so is the range itself.
+    assert match_score(ev("2019"), ch("Revenue for 2019-2020 rose.")) == 1.0
+    assert match_score(ev("2019-2020"), ch("Revenue for 2019-\n2020 rose.")) == 1.0
+    assert match_score(ev("2019-2020"), ch("Revenue for 2019 rose; 2020 fell.")) == 0.0
+    # The hyphenated word is not counted twice because the chunk offers two forms of it.
+    twice = "well-known well-known alpha bravo charlie delta echo foxtrot"
+    once = ch("well-known alpha bravo charlie delta echo foxtrot")
+    # Split reading: 8 of 10 tokens. Joined reading: 7 of 8. Never the full 1.0.
+    assert match_score(ev(twice), once) == pytest.approx(7 / 8)
+
+
+@pytest.mark.parametrize(
+    ("passage", "chunk", "hit"),
+    [
+        ("京", "总部设在东京。", True),
+        ("京", "总部设在上海。", False),
+        ("东", "Head office: 东京 (Tokyo).", True),
+        ("ก", "สวัสดีครับ ก็ได้", True),
+        ("東京都", "本社は東京都にあります。", True),
+        ("東京都", "東京と京都に支社があります。", False),
+    ],
+)
+def test_a_passage_shorter_than_one_bigram_is_matched_by_its_characters(passage, chunk, hit):
+    assert match_score(ev(passage), ch(chunk)) == (1.0 if hit else 0.0)
 
 
 def test_composed_and_decomposed_accents_match():
@@ -126,17 +190,104 @@ def test_passage_split_across_two_chunks_hits_the_chunk_holding_at_least_half():
     assert evidence_hits([ev(PASSAGE)], [small]) == [[]]
 
 
+TEN = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+
+
 def test_coverage_credits_a_passage_split_so_that_no_single_chunk_holds_half():
-    passage = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
-    parts = [ch("alpha bravo charlie delta"), ch("echo foxtrot golf"), ch("hotel india juliet")]
-    scores = retrieval_scores([ev(passage)], parts, ks=(1, 2, 3))
+    parts = [
+        ch("alpha bravo charlie delta", ordinal=4),
+        ch("echo foxtrot golf", ordinal=5),
+        ch("hotel india juliet", ordinal=6),
+    ]
+    scores = retrieval_scores([ev(TEN)], parts, ks=(1, 2, 3))
     assert scores["recall@3"] == 0.0 and scores["hit@3"] == 0.0 and scores["mrr"] == 0.0
     assert scores["coverage@1"] == 0.0
     assert scores["coverage@2"] == 0.0  # 7 of 10 tokens is under the coverage bar
     assert 0.7 < COVERAGE_THRESHOLD and scores["coverage@3"] == 1.0
-    # Chunks of another document do not count toward the union.
-    elsewhere = [parts[0], ch("echo foxtrot golf", OTHER), ch("hotel india juliet", OTHER)]
-    assert retrieval_scores([ev(passage)], elsewhere, ks=(3,))["coverage@3"] == 0.0
+    # Rank order does not matter, only position in the document.
+    shuffled = [parts[2], parts[0], parts[1]]
+    assert retrieval_scores([ev(TEN)], shuffled, ks=(3,))["coverage@3"] == 1.0
+    # Chunks of another document do not count.
+    elsewhere = [
+        parts[0],
+        ch("echo foxtrot golf", OTHER, ordinal=5),
+        ch("hotel india juliet", OTHER, ordinal=6),
+    ]
+    assert retrieval_scores([ev(TEN)], elsewhere, ks=(3,))["coverage@3"] == 0.0
+
+
+def test_coverage_ignores_words_scattered_over_chunks_that_are_not_adjacent():
+    # The same three pieces, far apart in the document: coincidence, not a split passage.
+    apart = [
+        ch("alpha bravo charlie delta", ordinal=2),
+        ch("echo foxtrot golf", ordinal=9),
+        ch("hotel india juliet", ordinal=30),
+    ]
+    assert retrieval_scores([ev(TEN)], apart, ks=(3,))["coverage@3"] == 0.0
+    # Two of them adjacent hold 7 of 10; the third, elsewhere, must not top it up.
+    mixed = [
+        ch("alpha bravo charlie delta", ordinal=4),
+        ch("echo foxtrot golf", ordinal=5),
+        ch("hotel india juliet", ordinal=30),
+    ]
+    assert retrieval_scores([ev(TEN)], mixed, ks=(3,))["coverage@3"] == 0.0
+
+
+def test_coverage_of_a_short_passage_needs_the_quote_across_adjacent_chunks():
+    # The reviewer's case: both words retrieved, in unrelated chunks.
+    scattered = [
+        ch("Backups run every night at two.", ordinal=1),
+        ch("The restore drill is held on Tuesday.", ordinal=7),
+    ]
+    scores = retrieval_scores([ev("every Tuesday")], scattered, ks=(2,))
+    assert scores["recall@2"] == 0.0 and scores["coverage@2"] == 0.0
+    # Adjacent, but the words are not next to each other across the join.
+    adjacent_not_quote = [
+        ch("Backups run every night at two.", ordinal=1),
+        ch("The restore drill is held on Tuesday.", ordinal=2),
+    ]
+    assert retrieval_scores([ev("every Tuesday")], adjacent_not_quote, ks=(2,))["coverage@2"] == 0.0
+    # Split exactly at the chunk boundary: covered, whichever chunk ranked first.
+    split = [
+        ch("Tuesday at ten in the morning.", ordinal=3),
+        ch("The oncall engineer rotates every", ordinal=2),
+    ]
+    scores = retrieval_scores([ev("every Tuesday")], split, ks=(1, 2))
+    assert scores["recall@2"] == 0.0
+    assert scores["coverage@1"] == 0.0 and scores["coverage@2"] == 1.0
+
+
+def test_coverage_counts_overlapping_text_of_adjacent_chunks_once():
+    doc_text = "The oncall engineer rotates every Tuesday at ten in the morning."
+    # With offsets: chunks overlap by "rotates every", and the second starts mid-word.
+    cut = doc_text.index("sday")
+    left = ch(doc_text[: doc_text.index("sday")], ordinal=0, start=0)
+    right = ch(doc_text[cut - 3 :], ordinal=1, start=cut - 3)
+    assert match_score(ev("every Tuesday"), left) == 0.0
+    assert match_score(ev("every Tuesday"), right) == 0.0
+    assert retrieval_scores([ev("every Tuesday")], [left, right], ks=(2,))["coverage@2"] == 1.0
+    # Without offsets the repeated text is found and dropped.
+    a = ch("Pages go to the oncall engineer, who rotates every", ordinal=0)
+    b = ch("the oncall engineer, who rotates every Tuesday at ten.", ordinal=1)
+    quote = "who rotates every Tuesday"
+    assert match_score(ev(quote), a) == 0.0 and match_score(ev(quote), b) == 1.0
+    # A passage needing a word twice does not get it from the overlap being read twice.
+    passage = "oncall engineer rotates every Tuesday and another engineer rotates every Friday too"
+    left = ch("alpha oncall engineer rotates every", ordinal=0)
+    right = ch("engineer rotates every Tuesday", ordinal=1)
+    scores = retrieval_scores([ev(passage)], [left, right], ks=(2,))
+    assert scores["coverage@2"] == 0.0  # 5 of 9 content tokens once the overlap is merged
+
+
+def test_without_ordinals_coverage_equals_recall():
+    parts = [ch("alpha bravo charlie delta"), ch("echo foxtrot golf"), ch("hotel india juliet")]
+    scores = retrieval_scores([ev(TEN), ev("hotel india")], parts, ks=(3,))
+    assert scores["recall@3"] == 0.5 and scores["coverage@3"] == 0.5
+    split = [ch("The oncall engineer rotates every"), ch("Tuesday at ten in the morning.")]
+    assert retrieval_scores([ev("every Tuesday")], split, ks=(2,))["coverage@2"] == 0.0
+    # One placed chunk beside an unplaced one is not a stretch either.
+    half = [ch("The oncall engineer rotates every", ordinal=2), ch("Tuesday at ten.")]
+    assert retrieval_scores([ev("every Tuesday")], half, ks=(2,))["coverage@2"] == 0.0
 
 
 def test_evidence_hits_shape_and_threshold():
@@ -166,22 +317,44 @@ def test_no_evidence_gives_no_metrics():
 
 
 def test_metrics_against_hand_computation():
-    # Evidence A is first hit at rank 2, B at rank 4; rank 3 repeats A.
-    retrieved = [ch(MISS), ch(A), ch(A + " again"), ch(B), ch(MISS)]
+    # Ten chunks, so every @k below has k chunks to look at.
+    # Evidence A is first hit at rank 2, B at rank 7; rank 3 repeats A.
+    retrieved = [ch(MISS), ch(A), ch(A + " again"), ch(MISS), ch(MISS), ch(MISS), ch(B)]
+    retrieved += [ch(MISS), ch(MISS), ch(MISS)]
     scores = retrieval_scores([ev(A), ev(B)], retrieved, ks=(1, 3, 5, 10))
     assert scores["recall@1"] == 0.0 and scores["hit@1"] == 0.0
     assert scores["recall@3"] == 0.5 and scores["hit@3"] == 1.0
-    assert scores["recall@5"] == 1.0 and scores["recall@10"] == 1.0
+    assert scores["recall@5"] == 0.5 and scores["hit@5"] == 1.0
+    assert scores["recall@10"] == 1.0 and scores["hit@10"] == 1.0
     assert scores["mrr"] == pytest.approx(1 / 2)
     ideal = 1 / math.log2(2) + 1 / math.log2(3)
     # The repeat of A at rank 3 earns nothing: each evidence item counts once.
-    assert scores["ndcg@3"] == pytest.approx((1 / math.log2(3)) / ideal)
-    assert scores["ndcg@5"] == pytest.approx((1 / math.log2(3) + 1 / math.log2(5)) / ideal)
     assert scores["ndcg@1"] == 0.0
-    assert scores["coverage@5"] == 1.0
+    assert scores["ndcg@3"] == pytest.approx((1 / math.log2(3)) / ideal)
+    assert scores["ndcg@5"] == pytest.approx((1 / math.log2(3)) / ideal)
+    assert scores["ndcg@10"] == pytest.approx((1 / math.log2(3) + 1 / math.log2(8)) / ideal)
+    assert scores["coverage@5"] == 0.5 and scores["coverage@10"] == 1.0
     assert set(scores) == {
         f"{name}@{k}" for name in ("recall", "hit", "ndcg", "coverage") for k in (1, 3, 5, 10)
     } | {"mrr"}
+
+
+def test_max_k_leaves_out_every_k_the_config_could_not_supply():
+    # A config that passes 5 chunks to the model: @10 would be @5 under another name.
+    retrieved = [ch(MISS), ch(A), ch(MISS), ch(B), ch(MISS)]
+    scores = retrieval_scores([ev(A), ev(B)], retrieved, ks=(1, 3, 5, 10), max_k=5)
+    assert set(scores) == {
+        f"{name}@{k}" for name in ("recall", "hit", "ndcg", "coverage") for k in (1, 3, 5)
+    } | {"mrr"}
+    assert scores["recall@5"] == 1.0 and scores["recall@3"] == 0.5
+    # Nothing is capped or renamed: the kept keys equal the unrestricted ones.
+    unrestricted = retrieval_scores([ev(A), ev(B)], retrieved, ks=(1, 3, 5, 10))
+    assert {k: v for k, v in unrestricted.items() if k in scores} == scores
+    assert unrestricted["recall@10"] == unrestricted["recall@5"]  # the number max_k withholds
+    # Every k too large leaves only the rank-free metric; None changes nothing.
+    assert retrieval_scores([ev(A)], retrieved, ks=(10, 20), max_k=5) == {"mrr": 0.5}
+    assert retrieval_scores([ev(A), ev(B)], retrieved, ks=(1, 3, 5, 10), max_k=None) == unrestricted
+    assert retrieval_scores([], retrieved, max_k=5) == {}
 
 
 def test_perfect_ranking_scores_one_everywhere():

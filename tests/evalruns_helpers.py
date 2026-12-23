@@ -2,17 +2,20 @@
 written by hand, and model stand-ins that can be told to fail."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 import httpx
+from arq import Retry
 
 from omni_rag.api.main import create_app
 from omni_rag.db import workspace_tx
 from omni_rag.embedders._http import ProviderError
 from omni_rag.evals.judges import FakeJudge, JudgeVerdict
 from omni_rag.generation.clients import FakeLLM
+from omni_rag.types import EmbedResult
 from omni_rag.worker.evalrun import eval_run_task
 from omni_rag.worker.settings import ingest_document_task
 
@@ -36,6 +39,32 @@ Q_BOTH = "What is checked every morning, and when must travel receipts be submit
 Q_NONE = "What is the wifi password for the office?"
 
 JUDGE = {"provider": "fake", "model": "fake"}
+
+# A second, larger corpus: twelve one-sentence sections that share almost no
+# words, and one question per section that repeats its sentence. Retrieval with
+# a working embedder puts the right chunk first for every one of them, and no
+# other chunk holds half of a section's words.
+FACTS = [
+    "Amber crew replaces the turbine seal each January using torque wrench T-11.",
+    "Gasket inspections belong to Birch squad and happen every second Friday.",
+    "Cobalt technicians flush the manifold with solvent before any welding starts.",
+    "Rotor balancing requires the Dune group to book the vibration rig overnight.",
+    "Solenoid failures are logged by Ember staff in the purple binder near dock nine.",
+    "Fjord operators grease bearing housings after six hundred running hours.",
+    "The diaphragm supplier Garnet ships spare membranes from Rotterdam within a week.",
+    "Harbor electricians calibrate flywheel sensors against the Geneva reference clock.",
+    "Indigo apprentices may adjust the governor only while a supervisor watches.",
+    "Injector nozzles clog when Juniper diesel sits longer than ninety days.",
+    "Kelp divers examine the piston cooling intake below the waterline every autumn.",
+    "Lumen auditors sign the regulator certificate after pressure reaches forty bar.",
+]
+# One word per fact that nothing else in the corpus has, cases 1 to 12.
+FACT_WORDS = ("Amber", "Birch", "Cobalt", "Dune", "Ember", "Fjord", "Garnet", "Harbor",
+              "Indigo", "Juniper", "Kelp", "Lumen")  # fmt: skip
+PLANT = (
+    "# Plant manual\n\n"
+    + "".join(f"## Bay {n}\n\n{fact}\n\n" for n, fact in enumerate(FACTS, start=1))
+).encode()
 
 
 def spec(**overrides: Any) -> dict[str, Any]:
@@ -150,9 +179,52 @@ class Lab:
         return r.json()
 
     async def work(self, **ctx: Any) -> list[str]:
-        """Run every queued eval-run job, as the worker would."""
+        """Run every queued eval-run job once, as the worker would."""
         base = {"pool": self.pool, "storage": self.storage} | ctx
         return [await eval_run_task(base, *args) for args in self.queue.take("eval_run_task")]
+
+    async def work_until_done(self, **ctx: Any) -> tuple[str, int]:
+        """Deliver the one queued eval-run job again and again, as the queue does
+        after a retry, until it stops asking. Returns (final status, deliveries)."""
+        base = {"pool": self.pool, "storage": self.storage} | ctx
+        [args] = self.queue.take("eval_run_task")
+        for delivery in range(1, 12):
+            try:
+                return await eval_run_task(base, *args), delivery
+            except Retry:
+                continue
+        raise AssertionError("the job never stopped retrying")
+
+    async def plant(self) -> tuple[str, str, dict[int, str]]:
+        """Upload the twelve-fact corpus, build a config that gives the model its
+        single best chunk, and write a frozen set with one case per fact.
+        Returns (config id, set id, {n: case id})."""
+        r = await self.client.post(
+            "/documents", files={"file": ("plant.md", PLANT, "text/markdown")}
+        )
+        assert r.status_code in (200, 201), r.text
+        self.documents["plant.md"] = r.json()["id"]
+        config_id = await self.config("plant", retriever={"mode": "vector", "top_k": 1})
+        r = await self.client.post("/eval-sets", json={"name": "plant"})
+        assert r.status_code == 201, r.text
+        set_id = r.json()["id"]
+        cases = {}
+        for n, fact in enumerate(FACTS, start=1):
+            body = {
+                "question": f"Bay {n}: {fact}",
+                "reference_answer": fact,
+                "gold_evidence": [{"document_id": self.documents["plant.md"], "passage": fact}],
+            }
+            r = await self.client.post(f"/eval-sets/{set_id}/cases", json=body)
+            assert r.status_code == 201, r.text
+            cases[n] = r.json()["id"]
+        assert (await self.client.post(f"/eval-sets/{set_id}/freeze")).status_code == 200
+        return config_id, set_id, cases
+
+    async def get(self, run_id: str) -> dict:
+        r = await self.client.get(f"/eval-runs/{run_id}")
+        assert r.status_code == 200, r.text
+        return r.json()
 
     async def run(self, config_id: str, set_id: str, **params: Any) -> dict:
         """Start a run, work it, and return it as the API reports it."""
@@ -194,19 +266,39 @@ def rank_of(texts: list[str], sentence: str) -> int | None:
 class CountingLLM(FakeLLM):
     """The offline LLM, counting calls; fails or cancels when told to."""
 
-    def __init__(self, *, fail_on: str | None = None, cancel_at: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fail_on: str | tuple[str, ...] | None = None,
+        cancel_at: int | None = None,
+        before_call: Callable[[int], Awaitable[None]] | None = None,
+    ) -> None:
         super().__init__("fake-llm")
         self.calls = 0
-        self.fail_on = fail_on
+        self.fail_on = (fail_on,) if isinstance(fail_on, str) else fail_on
         self.cancel_at = cancel_at
+        self.before_call = before_call
 
     async def complete(self, system: str, user: str, *, max_tokens: int, temperature: float):
         self.calls += 1
+        if self.before_call is not None:
+            await self.before_call(self.calls)
         if self.cancel_at is not None and self.calls == self.cancel_at:
             raise asyncio.CancelledError
-        if self.fail_on is not None and self.fail_on in user:
-            raise ProviderError("upstream said no")
+        if self.fail_on is not None and any(words in user for words in self.fail_on):
+            # What a real client raises: upstream detail that must never be stored.
+            raise ProviderError("https://api.example.test/v1/chat returned 500: upstream said no")
         return await super().complete(system, user, max_tokens=max_tokens, temperature=temperature)
+
+
+class BlindEmbedder:
+    """Embeds every query to the same vector, so retrieval ignores the question."""
+
+    model = "fake-evalrun"
+    dimension = 64
+
+    async def embed(self, texts: list[str]) -> EmbedResult:
+        return EmbedResult(vectors=[[1.0] + [0.0] * 63 for _ in texts], tokens=1, cost_usd=0.0)
 
 
 class CountingJudge(FakeJudge):

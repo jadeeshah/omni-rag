@@ -131,15 +131,18 @@ async def test_listing_and_reading_runs(lab):
     assert (await lab.client.get(f"/eval-runs/{uuid4()}/results")).status_code == 404
 
 
-async def test_compare_and_diff_between_a_wide_and_a_narrow_config(lab):
+async def test_compare_between_configs_that_give_the_model_different_amounts(lab):
     wide = await lab.config("wide", retriever={"mode": "vector", "top_k": 5})
     narrow = await lab.config("narrow", retriever={"mode": "vector", "top_k": 1})
     set_id, cases = await lab.eval_set()
-    # The hard case's gold chunk is retrieved by the wide config but is not its
-    # top hit, so the narrow config (top hit only) cannot have it.
+    # The hard case's gold chunk is retrieved by the wide config but is not its top hit.
     assert (rank_of(await lab.ranks(wide, Q_HARD), FAULT) or 0) > 1
     run_wide = await lab.run(wide, set_id)
     run_narrow = await lab.run(narrow, set_id)
+    assert run_wide["summary"]["ks"] == [1, 3, 5] and run_narrow["summary"]["ks"] == [1]
+    assert run_narrow["summary"]["dropped_ks"] == [3, 5, 10]
+    # Same documents: comparable, although the two configs index them differently.
+    assert run_wide["corpus"]["documents_hash"] == run_narrow["corpus"]["documents_hash"]
 
     r = await lab.client.get(
         "/eval-runs/compare", params={"ids": f"{run_wide['id']},{run_narrow['id']}"}
@@ -147,47 +150,32 @@ async def test_compare_and_diff_between_a_wide_and_a_narrow_config(lab):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["baseline"] == run_wide["id"] and body["eval_set"]["version"] == 1
-    assert [run["id"] for run in body["runs"]] == [run_wide["id"], run_narrow["id"]]
-    assert (
-        body["runs"][1]["summary"]["metrics"]["recall@5"]["mean"]
-        < (body["runs"][0]["summary"]["metrics"]["recall@5"]["mean"])
-    )
     [difference] = body["differences"]
-    assert difference["run_id"] == run_narrow["id"]
-    recall = difference["metrics"]["recall@5"]
-    assert recall["n"] == 4 and recall["mean_diff"] < 0  # narrow minus wide
-    assert recall["low"] <= recall["mean_diff"] <= recall["high"]
-    includes_zero = recall["low"] <= 0 <= recall["high"]
-    assert recall["label"] == ("no measurable change" if includes_zero else "worse")
-    # Both answer from the same top chunk, so the judged metrics do not move.
+    assert difference["run_id"] == run_narrow["id"] and difference["warnings"] == []
+    # recall@5 of a one-chunk context is not a number: it is not measured, and the
+    # comparison says which keys it left out instead of inventing a pair.
+    measured = set(difference["metrics"])
+    assert {"recall@1", "hit@1", "mrr", "pool_recall@1", "correctness_strict"} <= measured
+    assert not {m for m in measured if m.endswith(("@3", "@5", "@10"))}
+    skipped = {(m["metric"], m["missing_in"]) for m in difference["skipped_metrics"]}
+    assert {("recall@5", "other"), ("hit@3", "other"), ("pool_recall@5", "other")} <= skipped
+    # At k = 1 both configs retrieve the same top chunk for every case.
+    recall = difference["metrics"]["recall@1"]
+    assert recall["n"] == 4 and recall["mean_diff"] == 0 and recall["pairs"]["dropped"] == 0
+    assert recall["label"] == "no measurable change"
     assert difference["metrics"]["correctness"]["mean_diff"] == 0
-    assert difference["metrics"]["correctness"]["label"] == "no measurable change"
-    assert {"latency_ms", "cost_usd", "mrr", "faithfulness"} <= set(difference["metrics"])
 
-    r = await lab.client.get("/eval-runs/diff", params={"a": run_wide["id"], "b": run_narrow["id"]})
-    assert r.status_code == 200, r.text
-    diff = r.json()
-    assert diff["metrics"] == ["faithfulness", "correctness", "hit@10"]
-    assert diff["regressed"] >= 1 and diff["improved"] == 0
-    flipped = {c["case_id"]: c for c in diff["cases"]}
-    hard = flipped[cases["hard"]]
-    assert hard["question"] == Q_HARD and hard["flipped"] == {"hit@10": {"a": True, "b": False}}
-    assert len(hard["a"]["retrieved"]) > 1 and len(hard["b"]["retrieved"]) == 1
-    assert any(FAULT in chunk["text"] for chunk in hard["a"]["retrieved"])
-    assert not any(FAULT in chunk["text"] for chunk in hard["b"]["retrieved"])
-    assert hard["a"]["answer"] and hard["b"]["answer"]
-    assert cases["leave"] not in flipped  # top hit in both: nothing flipped
-
-    # Seen from the other side the same case is an improvement.
-    back = (
-        await lab.client.get("/eval-runs/diff", params={"a": run_narrow["id"], "b": run_wide["id"]})
+    diff = (
+        await lab.client.get("/eval-runs/diff", params={"a": run_wide["id"], "b": run_narrow["id"]})
     ).json()
-    assert back["improved"] == diff["regressed"] and back["regressed"] == 0
+    assert diff["metrics"] == ["faithfulness", "correctness", "hit@1"]  # largest k both have
+    assert diff["cases"] == [] and diff["improved"] == diff["regressed"] == 0
+    # hit@5 exists on one side only, so it cannot flip.
     one = await lab.client.get(
-        "/eval-runs/diff",
-        params={"a": run_wide["id"], "b": run_narrow["id"], "metric": "correctness"},
+        "/eval-runs/diff", params={"a": run_wide["id"], "b": run_narrow["id"], "metric": "hit@5"}
     )
-    assert one.json()["cases"] == [] and one.json()["metrics"] == ["correctness"]
+    assert one.status_code == 200 and one.json()["cases"] == []
+    assert cases["hard"]
 
 
 async def test_only_finished_runs_on_the_same_eval_set_can_be_compared(lab):
@@ -197,11 +185,13 @@ async def test_only_finished_runs_on_the_same_eval_set_can_be_compared(lab):
     run_a, run_b = await lab.run(config_id, set_a), await lab.run(config_id, set_b)
     pending = await lab.start(config_id, set_a)
 
-    async def compare(*ids):
-        return await lab.client.get("/eval-runs/compare", params={"ids": ",".join(ids)})
+    async def compare(*ids, **params):
+        return await lab.client.get("/eval-runs/compare", params={"ids": ",".join(ids)} | params)
 
     r = await compare(run_a["id"], run_b["id"])
     assert r.status_code == 422 and "same eval set version" in r.json()["detail"]
+    # Different cases cannot be paired, whatever the caller allows.
+    assert (await compare(run_a["id"], run_b["id"], allow_mismatch="true")).status_code == 422
     r = await compare(run_a["id"], pending["id"])
     assert r.status_code == 422 and "finished" in r.json()["detail"]
     assert (await compare(run_a["id"])).status_code == 422
@@ -225,11 +215,95 @@ async def test_only_finished_runs_on_the_same_eval_set_can_be_compared(lab):
     assert (await compare(run_a["id"], run_v2["id"])).status_code == 422
 
 
+async def test_runs_that_measured_differently_are_refused_or_flagged(lab):
+    config_id = await lab.config()
+    set_id, _ = await lab.eval_set()
+    base = await lab.run(config_id, set_id)
+    strict_match = await lab.run(config_id, set_id, match_threshold=1.0)
+    other_judge = await lab.run(config_id, set_id, judge={"provider": "fake", "model": "fake-b"})
+
+    async def compare(*ids, **params):
+        return await lab.client.get("/eval-runs/compare", params={"ids": ",".join(ids)} | params)
+
+    async def diff(a, b, **params):
+        return await lab.client.get("/eval-runs/diff", params={"a": a, "b": b} | params)
+
+    # Another evidence-match threshold: the retrieval numbers mean different things.
+    r = await compare(base["id"], strict_match["id"])
+    assert r.status_code == 422 and "match_threshold" in r.json()["detail"]
+    assert "allow_mismatch" in r.json()["detail"]
+    assert (await diff(base["id"], strict_match["id"])).status_code == 422
+    r = await compare(base["id"], strict_match["id"], allow_mismatch="true")
+    assert r.status_code == 200, r.text
+    [difference] = r.json()["differences"]
+    assert [w["what"] for w in difference["warnings"]] == ["match_threshold"]
+    for metric in ("recall@5", "hit@1", "mrr", "ndcg@3", "pool_recall@5"):
+        entry = difference["metrics"][metric]
+        assert entry["label"] == "not_comparable" and "match_threshold" in entry["reason"], metric
+    # The judge was the same, so the judged metrics keep their label.
+    assert difference["metrics"]["correctness"]["label"] == "no measurable change"
+    assert difference["metrics"]["faithfulness_strict"]["label"] == "no measurable change"
+    assert difference["metrics"]["failure_rate"]["label"] == "no measurable change"
+    r = await diff(base["id"], strict_match["id"], allow_mismatch="true")
+    assert r.status_code == 200 and [w["what"] for w in r.json()["warnings"]] == ["match_threshold"]
+
+    # Another judge: the judged numbers are two opinions, not one scale.
+    r = await compare(base["id"], other_judge["id"])
+    assert r.status_code == 422 and "judge" in r.json()["detail"]
+    r = await compare(base["id"], other_judge["id"], allow_mismatch="true")
+    [difference] = r.json()["differences"]
+    assert [w["what"] for w in difference["warnings"]] == ["judge"]
+    for metric in ("faithfulness", "correctness", "faithfulness_strict", "correctness_strict"):
+        assert difference["metrics"][metric]["label"] == "not_comparable", metric
+    assert difference["metrics"]["recall@5"]["label"] == "no measurable change"
+
+    # Another corpus: a document was added and the index rebuilt between the runs.
+    r = await lab.client.post(
+        "/documents", files={"file": ("late.md", b"# Late\n\nA later note.\n", "text/markdown")}
+    )
+    assert r.status_code == 201
+    assert await lab.config() == config_id  # rebuilds the index for the new document
+    later = await lab.run(config_id, set_id)
+    assert later["corpus"]["documents_hash"] != base["corpus"]["documents_hash"]
+    r = await compare(base["id"], later["id"])
+    assert r.status_code == 422 and "corpus" in r.json()["detail"]
+    assert (await diff(base["id"], later["id"])).status_code == 422
+    r = await compare(base["id"], later["id"], allow_mismatch="true")
+    [difference] = r.json()["differences"]
+    assert [w["what"] for w in difference["warnings"]] == ["corpus"]
+    for metric in ("recall@5", "mrr", "faithfulness", "correctness_strict"):
+        assert difference["metrics"][metric]["label"] == "not_comparable", metric
+    # Three runs: each is checked against the baseline, and one mismatch refuses all.
+    assert (await compare(base["id"], strict_match["id"], other_judge["id"])).status_code == 422
+    r = await compare(base["id"], strict_match["id"], other_judge["id"], allow_mismatch="true")
+    assert [[w["what"] for w in d["warnings"]] for d in r.json()["differences"]] == [
+        ["match_threshold"],
+        ["judge"],
+    ]
+
+
+async def test_configs_that_chunk_differently_are_comparable_on_the_same_documents(lab):
+    small = await lab.config("small")
+    large = await lab.config(
+        "large", chunker={"name": "structure", "size": 64, "overlap": 8, "tokenizer": "approx"}
+    )
+    set_id, _ = await lab.eval_set()
+    run_small, run_large = await lab.run(small, set_id), await lab.run(large, set_id)
+    assert run_small["corpus"]["hash"] != run_large["corpus"]["hash"]
+    assert run_small["corpus"]["documents_hash"] == run_large["corpus"]["documents_hash"]
+    r = await lab.client.get(
+        "/eval-runs/compare", params={"ids": f"{run_small['id']},{run_large['id']}"}
+    )
+    assert r.status_code == 200 and r.json()["differences"][0]["warnings"] == []
+
+
 async def test_human_labels_measure_agreement_with_the_judge(lab):
     config_id = await lab.config()
     set_id, cases = await lab.eval_set()
     started = await lab.start(config_id, set_id)
-    assert await lab.work(eval_judge=CountingJudge(fail_on="ZX-4471")) == ["succeeded"]
+    # The judge cannot be reached for one case's correctness, on every attempt.
+    status, _ = await lab.work_until_done(eval_judge=CountingJudge(fail_on="ZX-4471"))
+    assert status == "succeeded"
     run_id = started["id"]
     results = await lab.results(run_id)
 
@@ -259,6 +333,7 @@ async def test_human_labels_measure_agreement_with_the_judge(lab):
     agreement = (await lab.client.get(f"/eval-runs/{run_id}/judge-agreement")).json()
     faithfulness = agreement["faithfulness"]
     assert faithfulness["n"] == 5 and faithfulness["labels_without_verdict"] == 0
+    assert faithfulness["excluded_not_judged"] == 0
     assert faithfulness["agreement"]["raw"] == pytest.approx(0.8)
     assert faithfulness["agreement"]["n"] == 5 and "unreliable" in faithfulness["warning"]
     assert agreement["correctness"]["n"] == 1
@@ -295,8 +370,9 @@ async def test_a_case_that_could_not_be_answered_cannot_be_labelled(lab):
 
     config_id = await lab.config()
     set_id, cases = await lab.eval_set()
-    started = await lab.start(config_id, set_id)
-    assert await lab.work(eval_llm=CountingLLM(fail_on="wifi password")) == ["succeeded"]
+    started = await lab.start(config_id, set_id, max_failed_share=1.0)
+    status, _ = await lab.work_until_done(eval_llm=CountingLLM(fail_on="wifi password"))
+    assert status == "succeeded"
     r = await lab.client.put(
         f"/eval-runs/{started['id']}/results/{cases['none']}/labels/faithfulness",
         json={"passed": False},
@@ -327,6 +403,12 @@ async def test_another_workspace_cannot_reach_any_of_it(lab, make_workspace):
         r = await intruder.get("/eval-runs/diff", params={"a": run["id"], "b": second["id"]})
         assert r.status_code == 404
         assert (await intruder.put(label_path, json={"passed": False})).status_code == 404
+        assert (await intruder.post(f"/eval-runs/{run['id']}/retry")).status_code == 404
+        r = await intruder.get(
+            "/eval-runs/compare",
+            params={"ids": f"{run['id']},{second['id']}", "allow_mismatch": "true"},
+        )
+        assert r.status_code == 404
         assert (await intruder.get(f"/jobs/{run['job_id']}")).status_code == 404
         # Its own config against someone else's set, and the reverse: neither starts.
         r = await intruder.post(
@@ -357,3 +439,19 @@ async def test_requests_without_a_key_are_401(lab):
     async with client_for(lab.app, type("W", (), {"api_key": "orag_nope"})()) as anonymous:
         assert (await anonymous.get("/eval-runs")).status_code == 401
         assert (await anonymous.post("/eval-runs", json={})).status_code == 401
+
+
+async def test_a_queue_error_is_not_stored_with_its_detail(lab):
+    config_id = await lab.config()
+    set_id, _ = await lab.eval_set()
+
+    class Broken:
+        async def enqueue_job(self, *args, **kwargs):
+            raise ConnectionError("redis://10.0.0.9:6379 refused the connection")
+
+    lab.app.state.redis = Broken()
+    assert (await _post(lab, config_id, set_id)).status_code == 503
+    [run] = (await lab.client.get("/eval-runs")).json()
+    job = (await lab.client.get(f"/jobs/{run['job_id']}")).json()
+    assert job["status"] == "failed" and job["error"] == "could not be queued: ConnectionError"
+    assert "10.0.0.9" not in str(run) + str(job)

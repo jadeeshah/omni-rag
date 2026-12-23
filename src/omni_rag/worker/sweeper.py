@@ -26,7 +26,7 @@ from omni_rag.ingest import INGEST_JOB_KIND, refresh_index_status
 from omni_rag.jobs import fail_job, mark_failed_attempt
 from omni_rag.worker.enqueue import enqueue_ingest_job
 from omni_rag.worker.evalgen import GENERATE_TASK
-from omni_rag.worker.evalrun import sweep_eval_runs
+from omni_rag.worker.evalrun import EVAL_RUN_RUNNING_STALE_AFTER, sweep_eval_runs
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ async def sweep_workspace(
     queued_stale_after: timedelta = QUEUED_STALE_AFTER,
     running_stale_after: timedelta = RUNNING_STALE_AFTER,
     generation_queued_stale_after: timedelta = GENERATION_QUEUED_STALE_AFTER,
+    eval_run_running_stale_after: timedelta = EVAL_RUN_RUNNING_STALE_AFTER,
 ) -> dict[str, int]:
     """Returns how many jobs were re-enqueued and how many were failed for good."""
     async with workspace_tx(pool, workspace_id) as conn:
@@ -161,8 +162,9 @@ async def sweep_workspace(
             # For example its vector store is unreachable. One config must not
             # stop the sweep; the status is recomputed on the next read.
             logger.exception("sweeper: could not refresh index status for config %s", config_id)
+    # Eval runs have their own, longer timeout and so their own threshold.
     eval_runs = await sweep_eval_runs(
-        pool, redis, workspace_id, running_stale_after=running_stale_after
+        pool, redis, workspace_id, running_stale_after=eval_run_running_stale_after
     )
     return {
         "requeued": len(stale) + requeued_generation + eval_runs["requeued"],

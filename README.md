@@ -49,11 +49,22 @@ rate limits and the CI eval gate.
   using the same `answer()` as production. Per case it records retrieval
   scores (recall@k, hit@k, nDCG@k, MRR, coverage@k) from the gold passages,
   LLM-judged faithfulness and correctness, refusal accuracy on unanswerable
-  cases, latency and cost. Every aggregate has a 95% bootstrap interval.
+  cases, latency and cost. Every aggregate has a 95% bootstrap interval, and
+  says how many cases it is missing and why. A k larger than the number of
+  chunks the model is given is dropped rather than reported; `pool_recall@k`
+  scores the list a reranker chose from. Cases whose answer failed cannot
+  flatter a config: `failure_rate`, `faithfulness_strict` and
+  `correctness_strict` count them, and a run with too many of them
+  (`max_failed_share`, 5% by default) ends failed and can be retried.
   `compare` gives paired differences against a baseline run, labelled better,
-  worse or no measurable change; `diff` lists the cases that flipped. Human
-  labels on judged answers give a judge-agreement figure. Eval spend is logged
-  apart from production query spend.
+  worse or no measurable change; a metric with a value in only one of the two
+  runs for some case is labelled not comparable, with the dropped pairs
+  counted. Runs are comparable only on the same eval set version, documents,
+  evidence-match threshold and judge (`allow_mismatch=true` compares anyway
+  and flags it); a run stops if the corpus changes under it. `diff` lists the
+  cases that flipped, including answers that were lost. Human labels on judged
+  answers give a judge-agreement figure. Eval spend is logged apart from
+  production query spend.
 
 ## Run it locally
 
