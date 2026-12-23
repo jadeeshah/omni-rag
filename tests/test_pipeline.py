@@ -627,3 +627,20 @@ async def test_spend_before_a_failure_is_still_recorded(pool, workspace):
         )
     async with workspace_tx(pool, workspace.id) as conn:
         assert await conn.fetchval("select count(*) from usage_log") == 1
+
+
+@pytest.mark.parametrize("question", ["", "   ", "\n", "leave\x00policy"])
+async def test_answer_rejects_an_unusable_question_before_any_spend(pool, workspace, question):
+    from omni_rag.pipeline import InvalidQuestion
+
+    spec = make_spec()
+    await seed_chunks(pool, workspace.id, spec, ["Annual leave is twenty five days."])
+    config_id = await _config(pool, workspace.id, spec)
+    embedder = CountingEmbedder()
+    llm = ScriptedLLM("should never be called")
+    with pytest.raises(InvalidQuestion):
+        await answer(
+            pool, workspace.id, question, spec, config_id=config_id, embedder=embedder, llm=llm
+        )
+    assert embedder.calls == 0 and llm.calls == []
+    assert await _counts(pool, workspace.id) == (0, 0)

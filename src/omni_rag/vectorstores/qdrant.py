@@ -5,9 +5,15 @@ application-side payload filter on `workspace_id`, and it is built in exactly
 one place (`_scoped`): every search, scroll, count and delete goes through it.
 Retrieval also re-reads chunks from Postgres under row-level security, so a
 point id leaking from another workspace would resolve to nothing.
+
+Every call to the Qdrant client goes through `_Guarded`, which turns a
+connection failure, timeout or unexpected response into
+`VectorStoreUnavailable`.
 """
 
+import asyncio
 import hashlib
+import logging
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -15,15 +21,51 @@ from uuid import UUID
 
 from omni_rag.settings import Settings
 from omni_rag.types import VectorItem
-from omni_rag.vectorstores.errors import VectorStoreNotConfigured
+from omni_rag.vectorstores.errors import VectorStoreNotConfigured, VectorStoreUnavailable
+
+logger = logging.getLogger(__name__)
 
 COLLECTION_PREFIX = "omni_"
+_PAYLOAD_INDEX_FIELDS = ("workspace_id", "document_id", "chunk_config_hash")
+_DEFAULT_TIMEOUT_SECONDS = 10
 _UPSERT_BATCH = 256
 _ID_BATCH = 512
 
 # One client per process and target. The embedded mode keeps its data in the
 # client object, so it must be shared.
 _clients: dict[tuple[str | None, str | None], Any] = {}
+# (client target, collection) pairs whose payload indexes this process has
+# confirmed. Creating an index that exists is a no-op on the server.
+_indexed: set[tuple[tuple[str | None, str | None], str]] = set()
+
+
+def _outage_types() -> tuple[type[BaseException], ...]:
+    import httpx
+    from qdrant_client.http.exceptions import ApiException
+
+    # ApiException covers ResponseHandlingException (transport errors the client
+    # wrapped) and UnexpectedResponse (a non-2xx answer).
+    return (ApiException, httpx.TransportError, ConnectionError, TimeoutError, asyncio.TimeoutError)
+
+
+class _Guarded:
+    """The one place Qdrant client calls pass through."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def __getattr__(self, operation: str) -> Any:
+        method = getattr(self._client, operation)
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await method(*args, **kwargs)
+            except _outage_types() as exc:
+                # Hosts and upstream text stay in the log, not in the error.
+                logger.warning("qdrant %s failed: %r", operation, exc)
+                raise VectorStoreUnavailable("qdrant", operation) from exc
+
+        return call
 
 
 def _models() -> Any:
@@ -46,7 +88,12 @@ def _client(settings: Settings) -> Any:
 
         if settings.qdrant_url:
             _clients[key] = AsyncQdrantClient(
-                url=settings.qdrant_url, api_key=settings.qdrant_api_key
+                url=settings.qdrant_url,
+                api_key=settings.qdrant_api_key,
+                timeout=int(getattr(settings, "qdrant_timeout_seconds", _DEFAULT_TIMEOUT_SECONDS)),
+                # The version probe is a blocking call made while building the
+                # client; an unreachable server must not stall the event loop.
+                check_compatibility=False,
             )
         elif settings.qdrant_location == ":memory:":
             _clients[key] = AsyncQdrantClient(location=":memory:")
@@ -58,6 +105,7 @@ def _client(settings: Settings) -> Any:
 def reset_clients() -> None:
     """Forget cached clients (tests; an embedded client's data goes with it)."""
     _clients.clear()
+    _indexed.clear()
 
 
 def collection_name(model_key: str) -> str:
@@ -74,7 +122,11 @@ class QdrantStore:
 
     @property
     def _c(self) -> Any:
-        return _client(self._settings)
+        return _Guarded(_client(self._settings))
+
+    @property
+    def _target(self) -> tuple[str | None, str | None]:
+        return (self._settings.qdrant_url, self._settings.qdrant_location)
 
     @property
     def _embedded(self) -> bool:
@@ -84,9 +136,17 @@ class QdrantStore:
         m = _models()
         return m.FieldCondition(key="workspace_id", match=m.MatchValue(value=str(workspace_id)))
 
-    def _scoped(self, workspace_id: UUID, *conditions: Any) -> Any:
-        """The filter every read and delete uses. The workspace condition is not optional."""
-        return _models().Filter(must=[self._workspace_is(workspace_id), *conditions])
+    def _scoped(self, workspace_id: UUID, *conditions: Any, foreign: bool = False) -> Any:
+        """The only place a filter is built. The workspace condition is not optional.
+
+        Normally it selects this workspace's points. `foreign=True` selects
+        everyone else's instead, and is used once: to count (never read) ids an
+        upsert must not overwrite.
+        """
+        mine = self._workspace_is(workspace_id)
+        if foreign:
+            return _models().Filter(must=list(conditions), must_not=[mine])
+        return _models().Filter(must=[mine, *conditions])
 
     async def _exists(self, collection: str) -> bool:
         return bool(await self._c.collection_exists(collection))
@@ -103,11 +163,16 @@ class QdrantStore:
                 # Lost a creation race with another worker: fine if it exists now.
                 if not await self._exists(name):
                     raise
-            if not self._embedded:  # payload indexes do nothing in the embedded mode
-                for field in ("workspace_id", "document_id", "chunk_config_hash"):
-                    await self._c.create_payload_index(
-                        name, field_name=field, field_schema=m.PayloadSchemaType.KEYWORD
-                    )
+        # Payload indexes do nothing in the embedded mode. On a server they are
+        # (re)requested for existing collections too: a worker that died between
+        # creating the collection and indexing it would otherwise leave it
+        # unindexed for good, and `facet` needs the indexes.
+        if not self._embedded and (self._target, name) not in _indexed:
+            for field in _PAYLOAD_INDEX_FIELDS:
+                await self._c.create_payload_index(
+                    name, field_name=field, field_schema=m.PayloadSchemaType.KEYWORD
+                )
+            _indexed.add((self._target, name))
         size = (await self._c.get_collection(name)).config.params.vectors.size
         if size != dimension:
             raise ValueError(
@@ -151,10 +216,7 @@ class QdrantStore:
             # minted by our database, so this means something is badly wrong.
             foreign = await self._c.count(
                 name,
-                count_filter=m.Filter(
-                    must=[m.HasIdCondition(has_id=ids)],
-                    must_not=[self._workspace_is(workspace_id)],
-                ),
+                count_filter=self._scoped(workspace_id, m.HasIdCondition(has_id=ids), foreign=True),
                 exact=True,
             )
             if foreign.count:

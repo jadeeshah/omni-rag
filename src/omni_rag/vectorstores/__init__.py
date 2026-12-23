@@ -5,9 +5,9 @@ import asyncpg
 from omni_rag.config_spec import VectorStoreSpec
 from omni_rag.settings import Settings, get_settings
 from omni_rag.types import VectorStore
-from omni_rag.vectorstores.errors import VectorStoreNotConfigured
+from omni_rag.vectorstores.errors import VectorStoreNotConfigured, VectorStoreUnavailable
 
-__all__ = ["VectorStoreNotConfigured", "get_vector_store"]
+__all__ = ["VectorStoreNotConfigured", "VectorStoreUnavailable", "get_vector_store"]
 
 
 def get_vector_store(

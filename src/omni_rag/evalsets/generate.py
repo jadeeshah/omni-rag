@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import SimpleNamespace
@@ -35,11 +36,14 @@ MAX_OUTPUT_TOKENS = 1000
 MAX_QUESTION_CHARS = 1000
 MAX_ANSWER_CHARS = 4000
 
-# Overlap = share of the question's content words that also occur in the
-# passage: |Q ∩ P| / |Q|, over lowercased alphanumeric words of 3+ characters
-# that are not stopwords. Names and technical terms are legitimately shared, so
-# the bar is high: above it the question mostly restates the passage and a
-# keyword search would find the answer by wording alone.
+# Overlap = share of the question's content terms that also occur in the
+# passage: |Q ∩ P| / |Q|. Terms are Unicode words (casefolded) of 3+ characters
+# that are not English stopwords. Chinese and Japanese are written without
+# spaces, so a run of CJK characters is not one word: it contributes its
+# character bigrams instead (a lone character counts as itself). Names and
+# technical terms are legitimately shared, so the bar is high: above it the
+# question mostly restates the passage and a keyword search would find the
+# answer by wording alone.
 OVERLAP_THRESHOLD = 0.7
 
 _STOPWORDS = frozenset(
@@ -48,7 +52,10 @@ _STOPWORDS = frozenset(
     " there than then them they these those such any all each per about over under after before"
     " between during been being our your his her you one two also only more most some other".split()
 )
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"\w+")
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_SCRIPT_RUN = re.compile(f"[{_CJK}]+|[^{_CJK}]+")
+_IS_CJK = re.compile(f"[{_CJK}]")
 
 
 class EvalSetFrozen(RuntimeError):
@@ -56,7 +63,14 @@ class EvalSetFrozen(RuntimeError):
 
 
 def content_words(text: str) -> set[str]:
-    return {w for w in _WORD.findall(text.lower()) if len(w) >= 3 and w not in _STOPWORDS}
+    terms: set[str] = set()
+    for word in _WORD.findall(text.casefold()):
+        for run in _SCRIPT_RUN.findall(word):
+            if _IS_CJK.match(run):
+                terms.update(run[i : i + 2] for i in range(max(len(run) - 1, 1)))
+            elif len(run) >= 3 and run not in _STOPWORDS:
+                terms.add(run)
+    return terms
 
 
 def lexical_overlap(question: str, passage: str) -> float:
@@ -67,7 +81,10 @@ def lexical_overlap(question: str, passage: str) -> float:
 
 
 def normalise_question(question: str) -> str:
-    return " ".join(_WORD.findall(question.lower()))
+    """Key for spotting the same question twice: words only, any script, casefolded.
+    A question with no word characters keeps its own text as the key, so an empty
+    key can never make two different questions look alike."""
+    return " ".join(_WORD.findall(question.casefold())) or " ".join(question.casefold().split())
 
 
 # --- prompt ----------------------------------------------------------------
@@ -103,26 +120,48 @@ def build_prompts(
     return system, f"<passage-{nonce}>\n{cleaned}\n</passage-{nonce}>"
 
 
+_JSON_START = re.compile(r"[{\[]")
+
+
+def _json_values(raw: str) -> list[Any]:
+    """Every top-level JSON object or array found in the text, in order."""
+    decoder = json.JSONDecoder()
+    values: list[Any] = []
+    pos = 0
+    while (match := _JSON_START.search(raw, pos)) is not None:
+        try:
+            value, end = decoder.raw_decode(raw, match.start())
+        except ValueError:
+            pos = match.start() + 1
+            continue
+        values.append(value)
+        pos = end
+    return values
+
+
 def parse_items(raw: str, limit: int) -> list[tuple[str, str]] | None:
     """Pull `(question, reference_answer)` pairs out of a model reply.
 
-    Tolerates code fences and prose around the JSON. Returns None when no JSON
-    of the expected shape is found. Fields other than the two expected ones are
-    ignored, and at most `limit` items are kept.
+    Tolerates code fences and prose around the JSON. The reply's items are, in
+    order of preference: an object with an `items` list, else a list holding at
+    least one object. Brackets in the surrounding prose (`[1]`, `[]`) are not
+    mistaken for the answer. Returns None when the reply is unusable: no JSON of
+    that shape, or items none of which has both fields. `{"items": []}` is the
+    model's way of saying the passage holds nothing worth asking, and gives [].
+    Fields other than the two expected ones are ignored; at most `limit` items
+    are kept.
     """
-    decoder = json.JSONDecoder()
-    data: Any = None
-    for match in re.finditer(r"[{\[]", raw):
-        try:
-            data, _ = decoder.raw_decode(raw, match.start())
-        except ValueError:
-            continue
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            data = data["items"]
-        if isinstance(data, list):
-            break
-        data = None
-    if not isinstance(data, list):
+    values = _json_values(raw)
+    data: list[Any] | None = next(
+        (v["items"] for v in values if isinstance(v, dict) and isinstance(v.get("items"), list)),
+        None,
+    )
+    if data is None:
+        data = next(
+            (v for v in values if isinstance(v, list) and any(isinstance(i, dict) for i in v)),
+            None,
+        )
+    if data is None:
         return None
     out: list[tuple[str, str]] = []
     for item in data:
@@ -136,6 +175,8 @@ def parse_items(raw: str, limit: int) -> list[tuple[str, str]] | None:
             out.append((question[:MAX_QUESTION_CHARS], answer[:MAX_ANSWER_CHARS]))
         if len(out) >= limit:
             break
+    if data and not out:
+        return None  # items were sent, but none of them is usable
     return out
 
 
@@ -220,16 +261,34 @@ class UnparseableReply(ValueError):
         self.draft = draft
 
 
-async def draft_cases(writer: LLM, passage_text: str, k: int, temperature: float) -> PassageDraft:
-    """Ask for up to `k` questions; ask once more, more firmly, if any restates the passage."""
+async def draft_cases(
+    writer: LLM,
+    passage_text: str,
+    k: int,
+    temperature: float,
+    *,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> PassageDraft:
+    """Ask for up to `k` questions; ask once more, more firmly, if any restates the passage.
+
+    The first reply is paid for whatever happens next, so a second call that
+    fails (or is skipped because the job is stopping) keeps the first reply's
+    questions, flagged as high overlap.
+    """
     draft = PassageDraft(cases=[])
     items: list[tuple[str, str]] | None = None
     for firmer in (False, True):
         nonce = secrets.token_hex(8)
         system, user = build_prompts(passage_text, k, nonce, firmer=firmer)
-        result = await writer.complete(
-            system, user, max_tokens=MAX_OUTPUT_TOKENS, temperature=temperature
-        )
+        try:
+            result = await writer.complete(
+                system, user, max_tokens=MAX_OUTPUT_TOKENS, temperature=temperature
+            )
+        except Exception as exc:
+            if items is None:
+                raise
+            logger.warning("eval generation: firmer retry failed, keeping first reply: %r", exc)
+            break
         draft.calls += 1
         draft.tokens += result.input_tokens + result.output_tokens
         draft.cost_usd += result.cost_usd
@@ -240,6 +299,8 @@ async def draft_cases(writer: LLM, passage_text: str, k: int, temperature: float
             break  # keep the first, parseable reply
         items = parsed
         if all(lexical_overlap(q, passage_text) <= OVERLAP_THRESHOLD for q, _ in items):
+            break
+        if should_stop():
             break
     for question, answer in items or []:
         overlap = lexical_overlap(question, passage_text)
@@ -387,14 +448,28 @@ async def run_generation(
             result.passages_failed.append({"passage_key": key, "error": str(exc)})
 
     semaphore = asyncio.Semaphore(CONCURRENCY)
+    # The first error that makes going on pointless (provider unusable, set
+    # frozen, a write failing). Once set, no task starts another model call.
     fatal: list[BaseException] = []
+
+    async def log_paid(draft: PassageDraft, passage: Passage) -> None:
+        """Record spend for a passage whose cases were not stored."""
+        if not draft.calls:
+            return
+        try:
+            async with workspace_tx(pool, workspace_id) as conn:
+                await _log_usage(conn, workspace_id, writer.model, draft, passage)
+        except Exception:
+            logger.exception("eval generation: could not record usage for %s", passage.key)
 
     async def one(passage: Passage) -> None:
         async with semaphore:
             if fatal:
                 return
             try:
-                draft = await draft_cases(writer, passage.text, k, generator.temperature)
+                draft = await draft_cases(
+                    writer, passage.text, k, generator.temperature, should_stop=lambda: bool(fatal)
+                )
             except ProviderNotConfigured as exc:
                 fatal.append(exc)
                 return
@@ -404,32 +479,43 @@ async def run_generation(
                     {"passage_key": passage.key, "error": type(exc).__name__}
                 )
                 if isinstance(exc, UnparseableReply):  # the call was still paid for
-                    async with workspace_tx(pool, workspace_id) as conn:
-                        await _log_usage(conn, workspace_id, writer.model, exc.draft, passage)
+                    await log_paid(exc.draft, passage)
+                return
+            if fatal:
+                # The job is stopping (for example the set was frozen while this
+                # call was in flight). The call was paid for, so it is recorded.
+                await log_paid(draft, passage)
                 return
             # No await between the duplicate check and the claim: one task at a time.
             fresh: list[DraftCase] = []
             for case in draft.cases:
                 norm = normalise_question(case.question)
-                if not norm or norm in seen_questions:
+                if norm in seen_questions:
                     result.duplicates_dropped += 1
                     continue
                 seen_questions.add(norm)
                 fresh.append(case)
-            written = await _store_passage(
-                pool,
-                workspace_id,
-                job_id,
-                eval_set_id,
-                passage,
-                fresh,
-                draft,
-                parser=parser,
-                parser_hash=parser_hash,
-                generator=generator,
-                seed=seed,
-                model=writer.model,
-            )
+            try:
+                written = await _store_passage(
+                    pool,
+                    workspace_id,
+                    job_id,
+                    eval_set_id,
+                    passage,
+                    fresh,
+                    draft,
+                    parser=parser,
+                    parser_hash=parser_hash,
+                    generator=generator,
+                    seed=seed,
+                    model=writer.model,
+                )
+            except Exception as exc:
+                # Set before the semaphore is released, so no waiting task starts
+                # a call. The store rolled back, usage row included: log it apart.
+                fatal.append(exc)
+                await log_paid(draft, passage)
+                return
             if written is None:
                 return  # another run of this job already finished this passage
             result.cases_written += written

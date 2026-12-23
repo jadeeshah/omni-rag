@@ -96,6 +96,14 @@ async def add_generate_job(pool, ws_id, eval_set_id, **overrides) -> UUID:
     return await create_job(pool, ws_id, "generate_eval_cases", payload)
 
 
+async def finish_job(pool, ws_id, job_id) -> None:
+    """Mark a job done, as the worker task would; an eval set takes one active job at a time."""
+    async with workspace_tx(pool, ws_id) as conn:
+        await conn.execute(
+            "update jobs set status = 'succeeded', finished_at = now() where id = $1", job_id
+        )
+
+
 async def cases_of(pool, ws_id, eval_set_id) -> list[dict]:
     async with workspace_tx(pool, ws_id) as conn:
         rows = await conn.fetch(

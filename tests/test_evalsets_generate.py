@@ -13,6 +13,7 @@ from evalsets_helpers import (
     add_eval_set,
     add_generate_job,
     cases_of,
+    finish_job,
     items_json,
     markdown_doc,
 )
@@ -20,10 +21,14 @@ from evalsets_helpers import (
 from omni_rag.db import workspace_tx
 from omni_rag.embedders._http import ProviderError
 from omni_rag.evalsets.generate import (
+    CONCURRENCY,
     OVERLAP_THRESHOLD,
+    EvalSetFrozen,
     StubWriter,
     build_prompts,
+    content_words,
     lexical_overlap,
+    normalise_question,
     parse_items,
     run_generation,
 )
@@ -335,6 +340,7 @@ async def test_new_job_does_not_reuse_passages_the_set_already_covers(pool, work
                 lambda p, n, s: items_json((f"Question about {abs(hash(p))} arrangements?", "A."))
             ),
         )
+        await finish_job(pool, workspace.id, job_id)
     keys = [c["meta"]["passage_key"] for c in await cases_of(pool, workspace.id, set_id)]
     assert len(keys) == 6 and len(set(keys)) == 6
 
@@ -486,3 +492,285 @@ async def test_sweeper_fails_a_generation_job_whose_worker_died(pool, workspace,
         row = await conn.fetchrow("select status, error from jobs where id = $1", job_id)
     assert row["status"] == "failed" and "stopped responding" in row["error"]
     assert (await sweep_stale_jobs(pool, NoQueue()))["failed"] == 0
+
+
+# --- review fixes ------------------------------------------------------------
+
+RU_PASSAGE = (
+    "Резервные копии базы данных создаются каждую ночь в два часа. "
+    "Каждая копия передаётся во второй регион до начала рабочего дня. "
+    "Восстановление репетируют в первый понедельник каждого квартала, чтобы процедура "
+    "оставалась знакомой всей команде эксплуатации и новым сотрудникам отдела."
+)
+ZH_PASSAGE = "数据库备份每天凌晨两点由运维团队执行，每份备份都会在工作日开始之前复制到第二个区域。"
+
+
+def test_overlap_and_duplicate_key_work_for_cyrillic_text():
+    assert "резервные" in content_words(RU_PASSAGE)
+    assert lexical_overlap("Резервные копии базы данных создаются каждую ночь?", RU_PASSAGE) == 1.0
+    assert lexical_overlap("Как часто сохраняют хранилище информации?", RU_PASSAGE) == 0.0
+    a = normalise_question("Как часто сохраняют хранилище?")
+    b = normalise_question("Когда репетируют восстановление?")
+    assert a and b and a != b
+    assert normalise_question("КАК  часто сохраняют хранилище ?!") == a
+    # No word characters at all: the key falls back to the text, never to "".
+    assert normalise_question("???") == "???" and normalise_question("?!") != normalise_question(
+        "???"
+    )
+
+
+def test_overlap_uses_character_bigrams_where_text_has_no_spaces():
+    # A run of CJK characters is not one word: it is compared bigram by bigram.
+    assert content_words("数据库备份") == {"数据", "据库", "库备", "备份"}
+    assert lexical_overlap("数据库备份每天凌晨两点由运维团队执行", ZH_PASSAGE) == 1.0
+    assert lexical_overlap("夜间何时保存资料", ZH_PASSAGE) == 0.0
+    partial = lexical_overlap("数据库何时保存", ZH_PASSAGE)
+    assert 0.0 < partial < OVERLAP_THRESHOLD
+    # Mixed scripts keep Latin words whole and split only the CJK runs.
+    assert content_words("PostgreSQL数据库 backup") == {"postgresql", "数据", "据库", "backup"}
+
+
+async def test_non_latin_questions_are_kept_and_a_verbatim_copy_is_flagged(pool, workspace):
+    data = ("# Регламент\n\n" + RU_PASSAGE + "\n").encode()
+    await add_document(pool, workspace.id, data, "ru.md")
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(
+        pool, workspace.id, set_id, n_passages=1, questions_per_passage=2
+    )
+    copied = " ".join(RU_PASSAGE.split()[:9]) + "?"
+    writer = ScriptedWriter(
+        lambda p, n, s: items_json(
+            ("Как часто сохраняют хранилище информации?", "Каждую ночь."), (copied, "Да.")
+        )
+    )
+    result = await run_generation(pool, MemStorage(), workspace.id, job_id, writer=writer)
+    cases = await cases_of(pool, workspace.id, set_id)
+    assert result.duplicates_dropped == 0 and len(cases) == 2
+    assert len(writer.calls) == 2  # the copied question triggered the firmer retry
+    by_question = {c["question"]: c["meta"] for c in cases}
+    assert by_question[copied]["high_overlap"] is True and by_question[copied]["overlap"] == 1.0
+    assert by_question["Как часто сохраняют хранилище информации?"]["high_overlap"] is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'See note [1]: {"items": [{"question": "Q one?", "reference_answer": "A"}]}',
+        '[] {"items": [{"question": "Q one?", "reference_answer": "A"}]}',
+        'Options [1, 2] then [{"question": "Q one?", "reference_answer": "A"}]',
+        '{"note": "x"} {"items": [{"question": "Q one?", "reference_answer": "A"}]}',
+    ],
+)
+def test_parse_items_is_not_fooled_by_brackets_before_the_answer(raw):
+    assert parse_items(raw, 2) == [("Q one?", "A")]
+
+
+def test_parse_items_treats_a_reply_with_no_usable_items_as_unparseable():
+    assert parse_items("[]", 2) is None and parse_items("Sources: [1] [2]", 2) is None
+    assert parse_items('{"items": [{"question": "", "reference_answer": "A"}, "junk"]}', 2) is None
+    assert parse_items('[{"q": "wrong keys"}]', 2) is None
+    # An explicit empty items list is the model saying "nothing worth asking".
+    assert parse_items('Nothing here. {"items": []}', 2) == []
+
+
+async def test_reply_with_stray_brackets_and_no_items_fails_the_passage(pool, workspace):
+    await add_document(pool, workspace.id, markdown_doc("Alpha"))
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=2)
+
+    def reply(passage, n, system):
+        return "As noted in [] I have no questions." if n == 1 else unique_reply(passage, n, system)
+
+    result = await run_generation(
+        pool, MemStorage(), workspace.id, job_id, writer=ScriptedWriter(reply)
+    )
+    assert (result.passages_done, result.cases_written) == (1, 1)
+    assert [f["error"] for f in result.passages_failed] == ["UnparseableReply"]
+
+
+async def test_failed_firmer_retry_keeps_the_first_reply_and_its_cost(pool, workspace):
+    await add_document(pool, workspace.id, markdown_doc("Alpha"))
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=1)
+
+    def reply(passage, n, system):
+        if "reused too much" in system:
+            return ProviderError("down")
+        return items_json((" ".join(passage.split()[:12]) + "?", "Copied."))
+
+    writer = ScriptedWriter(reply)
+    result = await run_generation(pool, MemStorage(), workspace.id, job_id, writer=writer)
+    (case,) = await cases_of(pool, workspace.id, set_id)
+    assert len(writer.calls) == 2 and result.passages_failed == []
+    assert case["meta"]["high_overlap"] is True and case["meta"]["model_calls"] == 1
+    (usage,) = await usage_rows(pool, workspace.id)
+    assert usage["tokens"] == 15 and float(usage["cost_usd"]) == pytest.approx(0.001)
+
+
+class FreezingWriter:
+    """Freezes the eval set from inside its `freeze_on`-th call, as a reviewer could mid-job."""
+
+    model = "scripted"
+
+    def __init__(self, pool, ws_id, set_id, freeze_on: int) -> None:
+        self.pool, self.ws_id, self.set_id, self.freeze_on = pool, ws_id, set_id, freeze_on
+        self.calls = 0
+
+    async def complete(self, system: str, user: str, *, max_tokens: int, temperature: float):
+        from omni_rag.types import LLMResult
+
+        self.calls += 1
+        n = self.calls
+        await asyncio.sleep(0.01)
+        if n == self.freeze_on:
+            async with workspace_tx(self.pool, self.ws_id) as conn:
+                await conn.execute(
+                    "update eval_sets set frozen_at = now() where id = $1", self.set_id
+                )
+        return LLMResult(
+            text=items_json((f"Query number {n} regarding scheduling arrangements?", "A.")),
+            input_tokens=10,
+            output_tokens=5,
+            cost_usd=0.001,
+        )
+
+
+async def _thirty_passage_job(pool, workspace):
+    for name in ("Alpha", "Beta", "Gamma"):
+        await add_document(pool, workspace.id, markdown_doc(name, repeat=8), f"{name}.md")
+    set_id = await add_eval_set(pool, workspace.id)
+    job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=30)
+    return set_id, job_id
+
+
+async def test_freezing_the_set_mid_job_stops_model_calls_and_keeps_what_was_paid_for(
+    pool, workspace
+):
+    set_id, job_id = await _thirty_passage_job(pool, workspace)
+    writer = FreezingWriter(pool, workspace.id, set_id, freeze_on=6)
+
+    with pytest.raises(EvalSetFrozen):
+        await run_generation(pool, MemStorage(), workspace.id, job_id, writer=writer)
+
+    job = await get_job(pool, workspace.id, job_id)
+    assert len(job["payload"]["plan"]) == 30
+    # Calls already in flight finish; nothing new starts once a write is refused.
+    assert 6 <= writer.calls <= 6 + 2 * CONCURRENCY
+    # Every call made was paid for and is on record, stored case or not.
+    usage = await usage_rows(pool, workspace.id)
+    assert len(usage) == writer.calls and sum(u["tokens"] for u in usage) == 15 * writer.calls
+    # Cases written before the freeze are kept, one per ticked passage, and nothing after it.
+    cases = await cases_of(pool, workspace.id, set_id)
+    assert 1 <= len(cases) == len(job["payload"]["done"]) < writer.calls
+
+
+async def test_task_fails_once_without_retry_when_the_set_is_frozen_mid_job(pool, workspace):
+    set_id, job_id = await _thirty_passage_job(pool, workspace)
+    writer = FreezingWriter(pool, workspace.id, set_id, freeze_on=3)
+    ctx = {"pool": pool, "storage": MemStorage(), "eval_writer": writer}
+    assert await generate_eval_cases_task(ctx, str(job_id), str(workspace.id)) == "failed"
+    job = await get_job(pool, workspace.id, job_id)
+    assert (job["status"], job["attempts"]) == ("failed", 1) and "frozen" in job["error"]
+    assert writer.calls < 30
+
+
+async def test_a_failing_write_stops_the_job_and_still_records_the_paid_call(
+    pool, workspace, monkeypatch
+):
+    from omni_rag.evalsets import generate
+
+    set_id, job_id = await _thirty_passage_job(pool, workspace)
+    real_store = generate._store_passage
+    stores = 0
+
+    async def flaky_store(*args, **kwargs):
+        nonlocal stores
+        stores += 1
+        if stores == 3:
+            raise ConnectionError("database went away")
+        return await real_store(*args, **kwargs)
+
+    monkeypatch.setattr(generate, "_store_passage", flaky_store)
+    writer = ScriptedWriter(unique_reply)
+    with pytest.raises(ConnectionError):
+        await run_generation(pool, MemStorage(), workspace.id, job_id, writer=writer)
+    assert len(writer.calls) <= 3 + 2 * CONCURRENCY
+    assert len(await usage_rows(pool, workspace.id)) == len(writer.calls)
+    assert len(await cases_of(pool, workspace.id, set_id)) >= 2
+
+
+async def test_sweeper_fails_a_generation_job_that_never_reached_a_worker(pool, workspace):
+    from datetime import timedelta
+
+    from omni_rag.worker.sweeper import GENERATION_QUEUED_STALE_AFTER, sweep_workspace
+
+    assert GENERATION_QUEUED_STALE_AFTER >= timedelta(minutes=30)  # well past the 300 s backoff
+    set_id = await add_eval_set(pool, workspace.id)
+    lost = await add_generate_job(pool, workspace.id, set_id)
+    other_set = await add_eval_set(pool, workspace.id, "other")
+    fresh = await add_generate_job(pool, workspace.id, other_set)
+    async with workspace_tx(pool, workspace.id) as conn:
+        await conn.execute(
+            "update jobs set created_at = now() - interval '3 days' where id = $1", lost
+        )
+
+    class NoQueue:
+        async def enqueue_job(self, *a, **k):
+            raise AssertionError("generation jobs are not re-enqueued")
+
+    assert await sweep_workspace(pool, NoQueue(), workspace.id) == {"requeued": 0, "failed": 1}
+    job = await get_job(pool, workspace.id, lost)
+    assert job["status"] == "failed" and "never picked up" in job["error"]
+    assert (await get_job(pool, workspace.id, fresh))["status"] == "queued"
+    # The set is free again for a new request.
+    await add_generate_job(pool, workspace.id, set_id)
+
+
+async def test_sampled_passages_are_the_same_whatever_chunks_exist(pool, workspace):
+    """Chunker independence as behaviour: the plan for a seed does not change when the
+    documents are chunked, under two different chunker configs, between two jobs."""
+    from omni_rag.chunkers import get_chunker
+    from omni_rag.config_spec import ChunkerSpec
+    from omni_rag.types import ParsedDoc
+
+    for name in ("Alpha", "Beta"):
+        await add_document(pool, workspace.id, markdown_doc(name, repeat=3), f"{name}.md")
+
+    async def plan_for(set_name: str) -> list:
+        set_id = await add_eval_set(pool, workspace.id, set_name)
+        job_id = await add_generate_job(pool, workspace.id, set_id, n_passages=6, seed=11)
+        await run_generation(
+            pool, MemStorage(), workspace.id, job_id, writer=ScriptedWriter(unique_reply)
+        )
+        passages = [c["gold"][0]["passage"] for c in await cases_of(pool, workspace.id, set_id)]
+        return [(await get_job(pool, workspace.id, job_id))["payload"]["plan"], sorted(passages)]
+
+    before = await plan_for("before")
+
+    specs = [
+        ChunkerSpec(name="fixed", size=32, overlap=8, tokenizer="approx"),
+        ChunkerSpec(name="structure", size=200, overlap=0, tokenizer="approx"),
+    ]
+    async with workspace_tx(pool, workspace.id) as conn:
+        rows = await conn.fetch("select id, document_id, text, layout_json from parsed_docs")
+        for n, spec in enumerate(specs):
+            for row in rows:
+                doc = ParsedDoc.from_db(row["text"], json.loads(row["layout_json"]))
+                for chunk in get_chunker(spec).chunk(doc):
+                    await conn.execute(
+                        "insert into chunks (workspace_id, document_id, parsed_doc_id,"
+                        " chunk_config_hash, ordinal, text, metadata_json, token_count)"
+                        " values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)",
+                        workspace.id,
+                        row["document_id"],
+                        row["id"],
+                        f"cfg{n}",
+                        chunk.ordinal,
+                        chunk.text,
+                        json.dumps(chunk.metadata_json()),
+                        chunk.token_count,
+                    )
+        assert await conn.fetchval("select count(distinct chunk_config_hash) from chunks") == 2
+
+    after = await plan_for("after")
+    assert len(before[0]) == 6 and after == before

@@ -1,5 +1,7 @@
 """Eval set endpoints: create, generate, review, freeze, new version, isolation."""
 
+import asyncio
+import json
 from uuid import UUID, uuid4
 
 import httpx
@@ -232,7 +234,8 @@ async def test_human_cases_and_evidence_validation(client, pool, workspace):
     assert ok.status_code == 201
     case = ok.json()
     assert (case["source"], case["review_status"]) == ("human", "accepted")
-    assert len(case["gold_evidence"]) == 2 and case["gold_evidence"][1]["page"] is None
+    # A page left out is filled in from where the passage is found.
+    assert [e["page"] for e in case["gold_evidence"]] == [1, 1]
     assert case["metadata"] == {"unanswerable": False}
 
     unanswerable = await client.post(
@@ -456,3 +459,194 @@ async def test_another_workspace_cannot_touch_a_set_its_cases_or_documents(
     unchanged = (await client.get(f"/eval-cases/{case['id']}", headers=auth(a))).json()
     assert unchanged == case
     assert (await client.get(base, headers=auth(a))).json()["frozen_at"] is None
+
+
+# --- review fixes ------------------------------------------------------------
+
+
+async def test_only_one_generation_job_per_set_is_active_at_a_time(
+    client, pool, workspace, queue, storage
+):
+    await add_document(pool, workspace.id, markdown_doc("Alpha", repeat=3))
+    es = await make_set(client, workspace)
+    other = await make_set(client, workspace, "other")
+    url = f"/eval-sets/{es['id']}/generate"
+
+    responses = await asyncio.gather(
+        *(client.post(url, headers=auth(workspace), json=GEN) for _ in range(6))
+    )
+    codes = sorted(r.status_code for r in responses)
+    assert codes == [202] + [409] * 5
+    assert "already" in next(r for r in responses if r.status_code == 409).json()["detail"]
+    assert len(queue.jobs) == 1
+    # Another set is not blocked.
+    assert (
+        await client.post(f"/eval-sets/{other['id']}/generate", headers=auth(workspace), json=GEN)
+    ).status_code == 202
+
+    assert await run_queued(queue, pool, storage) == ["succeeded", "succeeded"]
+    # Once the job is finished the set takes a new one, and no question is written twice.
+    assert (await client.post(url, headers=auth(workspace), json=GEN)).status_code == 202
+    assert await run_queued(queue, pool, storage) == ["succeeded"]
+    cases = await cases_of(pool, workspace.id, UUID(es["id"]))
+    questions = [c["question"] for c in cases]
+    passages = [c["meta"]["passage_key"] for c in cases]
+    assert len(cases) >= 4 and len(set(questions)) == len(cases) == len(set(passages))
+
+
+async def test_freezing_while_a_generation_job_runs_stops_it(
+    client, pool, workspace, queue, storage
+):
+    """The freeze arrives over HTTP while the worker is in the middle of the job."""
+    from omni_rag.types import LLMResult
+
+    for name in ("Alpha", "Beta"):
+        doc_id = await add_document(pool, workspace.id, markdown_doc(name, repeat=6), f"{name}.md")
+    es = await make_set(client, workspace)
+    base = f"/eval-sets/{es['id']}"
+    accepted = await client.post(
+        f"{base}/cases",
+        headers=auth(workspace),
+        json={
+            "question": "When are backups taken?",
+            "gold_evidence": [{"document_id": str(doc_id), "passage": PASSAGE}],
+        },
+    )
+    assert accepted.status_code == 201
+    started = await client.post(
+        f"{base}/generate", headers=auth(workspace), json={**GEN, "n_passages": 20}
+    )
+    assert started.status_code == 202
+
+    class FreezeOverHttp:
+        model = "scripted"
+        calls = 0
+        freeze_status = None
+
+        async def complete(self, system, user, *, max_tokens, temperature):
+            type(self).calls += 1
+            n = type(self).calls
+            if n == 4:
+                resp = await client.post(f"{base}/freeze", headers=auth(workspace))
+                type(self).freeze_status = resp.status_code
+            text = json.dumps(
+                {"items": [{"question": f"Query {n} on arrangements?", "reference_answer": "A."}]}
+            )
+            return LLMResult(text=text, input_tokens=10, output_tokens=5, cost_usd=0.0)
+
+    (name, args) = queue.jobs.pop()
+    ctx = {"pool": pool, "storage": storage, "eval_writer": FreezeOverHttp()}
+    assert await generate_eval_cases_task(ctx, *args) == "failed"
+    assert FreezeOverHttp.freeze_status == 200 and FreezeOverHttp.calls < 20
+
+    detail = (await client.get(base, headers=auth(workspace))).json()
+    assert detail["frozen_at"] is not None
+    assert detail["last_generation"]["status"] == "failed"
+    assert "frozen" in detail["last_generation"]["error"]
+    # Whatever was written before the freeze stays; nothing was added after it.
+    async with workspace_tx(pool, workspace.id) as conn:
+        late = await conn.fetchval(
+            "select count(*) from eval_cases c join eval_sets s on s.id = c.eval_set_id"
+            " where s.id = $1 and c.created_at > s.frozen_at",
+            UUID(es["id"]),
+        )
+    assert late == 0
+    total = (await client.get(f"{base}/cases", headers=auth(workspace))).json()["total"]
+    assert 1 <= total < 21
+
+
+async def test_blank_questions_are_rejected_on_create_and_edit(client, pool, workspace):
+    es = await make_set(client, workspace)
+    url = f"/eval-sets/{es['id']}/cases"
+    for question in ("   ", "\n\t", "bad\u0000byte"):
+        resp = await client.post(url, headers=auth(workspace), json={"question": question})
+        assert resp.status_code == 422, repr(question)
+    case = (
+        await client.post(url, headers=auth(workspace), json={"question": "  Padded?  "})
+    ).json()
+    assert case["question"] == "Padded?"
+    patch_url = f"/eval-cases/{case['id']}"
+    assert (
+        await client.patch(patch_url, headers=auth(workspace), json={"question": "   "})
+    ).status_code == 422
+    unchanged = await client.patch(
+        patch_url, headers=auth(workspace), json={"question": " Padded? "}
+    )
+    assert unchanged.status_code == 200 and "edited" not in unchanged.json()["metadata"]
+    assert (await client.get(patch_url, headers=auth(workspace))).json()["question"] == "Padded?"
+
+
+async def test_evidence_needs_a_meaningful_passage_on_a_page_it_occurs_on(client, pool, workspace):
+    # Two pages: the backups sentence is on page 1, the oncall sentence on page 2.
+    page_one = "Database backups are taken every night at two in the morning. Error code ZX-4417."
+    page_two = "The oncall engineer rotates every Tuesday at ten. Database backups are checked."
+    text = page_one + "\n\f" + page_two
+    doc_id = await add_document(pool, workspace.id, text.encode(), "paged.md", parsed=False)
+    layout = {"pages": [[1, 0, len(page_one) + 2], [2, len(page_one) + 2, len(text)]]}
+    async with workspace_tx(pool, workspace.id) as conn:
+        await conn.execute(
+            "insert into parsed_docs (workspace_id, document_id, parser_config_hash, text,"
+            " layout_json) values ($1, $2, 'test-parser', $3, $4::jsonb)",
+            workspace.id,
+            doc_id,
+            text,
+            json.dumps(layout),
+        )
+    es = await make_set(client, workspace)
+    url = f"/eval-sets/{es['id']}/cases"
+
+    async def post(**item):
+        body = {"question": "Q?", "gold_evidence": [{"document_id": str(doc_id), **item}]}
+        return await client.post(url, headers=auth(workspace), json=body)
+
+    # Too short to pin anything down, even though each occurs in the text.
+    for passage in ("e", "of", "at two", "the"):
+        resp = await post(passage=passage)
+        assert resp.status_code == 422 and "too short" in resp.json()["detail"], passage
+    # Short exact facts and a three-word quote are fine; the page is filled in.
+    for passage, page in (("ZX-4417", 1), ("every Tuesday", 2), ("at two in", 1)):
+        resp = await post(passage=passage)
+        assert resp.status_code == 201, passage
+        assert resp.json()["gold_evidence"][0]["page"] == page
+    # A given page must be one the passage occurs on.
+    assert (await post(passage="every Tuesday at ten", page=2)).status_code == 201
+    wrong = await post(passage="every Tuesday at ten", page=1)
+    assert wrong.status_code == 422 and "page 1" in wrong.json()["detail"]
+    assert (await post(passage="ZX-4417", page=9999)).status_code == 422
+    # On both pages: either is accepted, and the first is used when none is given.
+    assert (await post(passage="Database backups", page=2)).status_code == 201
+    assert (await post(passage="Database backups")).json()["gold_evidence"][0]["page"] == 1
+    # Editing goes through the same checks.
+    case = (await post(passage="ZX-4417")).json()
+    bad = await client.patch(
+        f"/eval-cases/{case['id']}",
+        headers=auth(workspace),
+        json={"gold_evidence": [{"document_id": str(doc_id), "passage": "ZX-4417", "page": 2}]},
+    )
+    assert bad.status_code == 422
+
+
+async def test_a_given_page_is_refused_when_the_document_has_no_page_information(
+    client, pool, workspace
+):
+    text = "The quarterly restore drill is led by the platform team."
+    doc_id = await add_document(pool, workspace.id, text.encode(), "nopages.md", parsed=False)
+    async with workspace_tx(pool, workspace.id) as conn:
+        await conn.execute(
+            "insert into parsed_docs (workspace_id, document_id, parser_config_hash, text)"
+            " values ($1, $2, 'test-parser', $3)",
+            workspace.id,
+            doc_id,
+            text,
+        )
+    es = await make_set(client, workspace)
+    url = f"/eval-sets/{es['id']}/cases"
+    item = {"document_id": str(doc_id), "passage": "restore drill"}
+    ok = await client.post(
+        url, headers=auth(workspace), json={"question": "Q?", "gold_evidence": [item]}
+    )
+    assert ok.status_code == 201 and ok.json()["gold_evidence"][0]["page"] is None
+    refused = await client.post(
+        url, headers=auth(workspace), json={"question": "Q?", "gold_evidence": [item | {"page": 1}]}
+    )
+    assert refused.status_code == 422 and "no page information" in refused.json()["detail"]

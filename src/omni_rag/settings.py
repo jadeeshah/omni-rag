@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     qdrant_url: str | None = None
     qdrant_api_key: str | None = None
     qdrant_location: str | None = None
+    qdrant_timeout_seconds: float = 10.0
 
     langfuse_public_key: str | None = None
     langfuse_secret_key: str | None = None

@@ -19,13 +19,24 @@ logger = logging.getLogger(__name__)
 GENERATE_TASK = "generate_eval_cases_task"
 
 
+class GenerationAlreadyActive(Exception):
+    """The eval set already has a generation job queued or running."""
+
+
 async def enqueue_generation(
     pool: asyncpg.Pool, redis: Any, workspace_id: UUID, payload: dict[str, Any]
 ) -> UUID:
     """Create the job row, then queue it. Raises RuntimeError when the queue refuses;
-    the job is then marked failed."""
-    async with workspace_tx(pool, workspace_id) as conn:
-        job_id = await insert_job(conn, workspace_id, GENERATE_JOB_KIND, payload)
+    the job is then marked failed.
+
+    One active job per eval set: two jobs would each plan passages and check for
+    duplicate questions on their own. The unique index `jobs_active_evalgen_uidx`
+    decides, so concurrent requests cannot both get in."""
+    try:
+        async with workspace_tx(pool, workspace_id) as conn:
+            job_id = await insert_job(conn, workspace_id, GENERATE_JOB_KIND, payload)
+    except asyncpg.UniqueViolationError as exc:
+        raise GenerationAlreadyActive(payload.get("eval_set_id")) from exc
     try:
         await redis.enqueue_job(GENERATE_TASK, str(job_id), str(workspace_id), _job_id=str(job_id))
     except Exception as exc:

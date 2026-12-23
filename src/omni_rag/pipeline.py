@@ -63,6 +63,21 @@ class Answer:
     trace: dict[str, object] = field(default_factory=dict, repr=False)
 
 
+class InvalidQuestion(ValueError):
+    """The question is empty after trimming, or contains a NUL character
+    (Postgres text cannot store one, so the query could never be logged)."""
+
+
+def clean_question(question: str) -> str:
+    """Trimmed question, or InvalidQuestion. Called before anything is spent."""
+    cleaned = question.strip()
+    if not cleaned:
+        raise InvalidQuestion("the question is empty")
+    if "\x00" in cleaned:
+        raise InvalidQuestion("the question contains a NUL character")
+    return cleaned
+
+
 @dataclass
 class _Usage:
     kind: str
@@ -84,6 +99,7 @@ async def answer(
     reranker: Reranker | None = None,
     log: bool = True,
 ) -> Answer:
+    clean_question(question)  # raises before anything is resolved or spent
     # Every stage the config names is resolved before any spend: a missing key or
     # package for the generator, reranker, embedder or vector store fails here.
     generator: LLM = llm if llm is not None else _resolve_llm(spec)

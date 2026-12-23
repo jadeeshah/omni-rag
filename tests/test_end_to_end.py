@@ -632,3 +632,110 @@ async def test_job_survives_an_unreachable_vector_store(
         monkeypatch.setattr(get_settings(), "qdrant_location", ":memory:")
         assert await _run_worker(queue, pool, storage) == ["succeeded"]
         assert (await client.get(f"/configs/{cfg['id']}/index")).json()["status"] == "ready"
+
+
+@pytest.fixture
+def qdrant_down(monkeypatch):
+    """Call the returned function to make Qdrant unreachable: a closed local port."""
+    from omni_rag.settings import get_settings
+    from omni_rag.vectorstores import qdrant
+
+    def go_down() -> None:
+        monkeypatch.setattr(get_settings(), "qdrant_location", None)
+        monkeypatch.setattr(get_settings(), "qdrant_url", "http://127.0.0.1:9")
+        qdrant.reset_clients()
+
+    yield go_down
+    qdrant.reset_clients()
+
+
+async def test_unreachable_vector_store_is_503_on_every_route_and_leaks_nothing(
+    pool, workspace, storage, qdrant_memory, qdrant_down
+):
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    async with _client(app, workspace) as client:
+        up = await client.post(
+            "/documents", files={"file": ("handbook.md", HANDBOOK, "text/markdown")}
+        )
+        cfg = (await client.post("/configs", json={"name": "qd", "spec": QDRANT_SPEC})).json()
+        await client.post(f"/configs/{cfg['id']}/index")
+        assert await _run_worker(queue, pool, storage) == ["succeeded"]
+        ok = await client.post(f"/configs/{cfg['id']}/query", json={"question": "annual leave?"})
+        assert ok.status_code == 200 and ok.json()["refused"] is False
+
+        qdrant_down()
+        unavailable = {"detail": "vector store 'qdrant' is unavailable; try again"}
+        for r in (
+            await client.post(f"/configs/{cfg['id']}/query", json={"question": "annual leave?"}),
+            await client.get(f"/configs/{cfg['id']}/index"),
+            await client.post(f"/configs/{cfg['id']}/index"),
+        ):
+            assert r.status_code == 503 and r.json() == unavailable, r.text
+        gone = await client.delete(f"/documents/{up.json()['id']}")
+        assert gone.status_code == 503 and "was not deleted" in gone.json()["detail"]
+        assert "127.0.0.1" not in gone.text
+        assert (await client.get(f"/documents/{up.json()['id']}")).status_code == 200
+
+
+async def test_store_outage_during_ingest_is_a_failed_attempt_that_is_retried(
+    pool, workspace, storage, qdrant_memory, qdrant_down, monkeypatch
+):
+    from arq import Retry
+
+    from omni_rag.settings import get_settings
+    from omni_rag.vectorstores import qdrant
+
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    async with _client(app, workspace) as client:
+        await client.post("/documents", files={"file": ("handbook.md", HANDBOOK, "text/markdown")})
+        cfg = (await client.post("/configs", json={"name": "qd", "spec": QDRANT_SPEC})).json()
+        job_id = (await client.post(f"/configs/{cfg['id']}/index")).json()["job_ids"][0]
+
+        qdrant_down()
+        with pytest.raises(Retry):
+            await _run_worker(queue, pool, storage)
+        async with workspace_tx(pool, workspace.id) as conn:
+            job = await conn.fetchrow(
+                "select status, attempts, error from jobs where id = $1", job_id
+            )
+        assert (job["status"], job["attempts"]) == ("queued", 1)
+        assert "VectorStoreUnavailable" in job["error"] and "127.0.0.1" not in job["error"]
+
+        # The store comes back: the same job succeeds on its next attempt.
+        monkeypatch.setattr(get_settings(), "qdrant_url", None)
+        monkeypatch.setattr(get_settings(), "qdrant_location", ":memory:")
+        qdrant.reset_clients()
+        assert await _run_worker(queue, pool, storage) == ["succeeded"]
+        assert (await client.get(f"/configs/{cfg['id']}/index")).json()["status"] == "ready"
+
+
+@pytest.mark.parametrize("question", ["   ", "\n\t ", "what is\x00 the leave policy?", "\x00"])
+async def test_unusable_question_is_422_before_anything_is_spent(
+    pool, workspace, storage, question
+):
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    async with _client(app, workspace) as client:
+        cfg = await _indexed(client, queue, pool, storage)
+        r = await client.post(f"/configs/{cfg['id']}/query", json={"question": question})
+        assert r.status_code == 422, r.text
+    assert await _usage(pool, workspace.id) == []  # no embed_query, no generate
+    async with workspace_tx(pool, workspace.id) as conn:
+        assert await conn.fetchval("select count(*) from query_logs") == 0
+
+
+async def test_question_is_trimmed_and_the_length_limit_holds_over_http(pool, workspace, storage):
+    queue = QueueStub()
+    app = create_app(pool=pool, storage=storage, redis=queue)
+    keyword = {**SPEC, "retriever": {"mode": "keyword", "top_k": 3}}
+    async with _client(app, workspace) as client:
+        cfg = await _indexed(client, queue, pool, storage, keyword)
+        url = f"/configs/{cfg['id']}/query"
+        padded = await client.post(url, json={"question": "  annual leave days?  "})
+        assert padded.status_code == 200 and padded.json()["refused"] is False
+        # The longest allowed question reaches keyword search and comes back cleanly.
+        longest = await client.post(url, json={"question": "x" * 4000})
+        assert longest.status_code == 200 and longest.json()["refused"] is True
+        assert (await client.post(url, json={"question": "x" * 4001})).status_code == 422

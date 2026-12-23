@@ -11,7 +11,7 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from omni_rag.api.deps import Auth, Pool, not_found, record
 from omni_rag.config_spec import GeneratorSpec, ParserSpec
@@ -20,7 +20,7 @@ from omni_rag.evalsets.evidence import EvidenceError, EvidenceItem, validate_evi
 from omni_rag.evalsets.generate import GENERATE_JOB_KIND, get_writer
 from omni_rag.evalsets.sampling import DEFAULT_PASSAGE_WORDS
 from omni_rag.generation.errors import ProviderNotConfigured
-from omni_rag.worker.evalgen import enqueue_generation
+from omni_rag.worker.evalgen import GenerationAlreadyActive, enqueue_generation
 
 router = APIRouter(prefix="/eval-sets", tags=["eval sets"])
 cases_router = APIRouter(prefix="/eval-cases", tags=["eval sets"])
@@ -48,11 +48,25 @@ class GenerateBody(BaseModel):
     generator: GeneratorSpec
 
 
+def _clean_question(value: str | None) -> str | None:
+    """Strip first, then validate: a question of spaces is no question."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        raise ValueError("question is empty")
+    if "\x00" in value:
+        raise ValueError("question contains a NUL character")
+    return value
+
+
 class CaseCreate(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     reference_answer: str | None = Field(default=None, max_length=8000)
     gold_evidence: list[EvidenceItem] = Field(default_factory=list, max_length=20)
     unanswerable: bool = False
+
+    _question = field_validator("question")(_clean_question)
 
 
 class CasePatch(BaseModel):
@@ -60,6 +74,8 @@ class CasePatch(BaseModel):
     reference_answer: str | None = Field(default=None, max_length=8000)
     gold_evidence: list[EvidenceItem] | None = Field(default=None, max_length=20)
     review_status: ReviewStatus | None = None
+
+    _question = field_validator("question")(_clean_question)
 
 
 def _case(row: Any) -> dict[str, Any]:
@@ -191,6 +207,11 @@ async def generate_cases(
     }
     try:
         job_id = await enqueue_generation(pool, redis, auth.workspace_id, payload)
+    except GenerationAlreadyActive as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "a generation job is already queued or running for this eval set",
+        ) from exc
     except RuntimeError as exc:
         logger.exception("could not enqueue eval generation for set %s", eval_set_id)
         raise HTTPException(
@@ -247,7 +268,7 @@ async def add_case(eval_set_id: UUID, body: CaseCreate, auth: Auth, pool: Pool) 
             f" returning {CASE_COLUMNS}",
             auth.workspace_id,
             eval_set_id,
-            body.question.strip(),
+            body.question,
             body.reference_answer,
             json.dumps(evidence),
             json.dumps({"unanswerable": body.unanswerable}),
@@ -289,8 +310,8 @@ async def review_case(case_id: UUID, body: CasePatch, auth: Auth, pool: Pool) ->
         metadata = json.loads(case["metadata_json"])
         edited = False
         if "question" in sent and body.question is not None:
-            edited |= body.question.strip() != question
-            question = body.question.strip()
+            edited |= body.question != question
+            question = body.question
         if "reference_answer" in sent:
             edited |= body.reference_answer != answer
             answer = body.reference_answer

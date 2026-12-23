@@ -267,15 +267,233 @@ def test_qdrant_without_a_url_is_a_typed_not_configured_error(pool, monkeypatch)
     assert err.value.provider == "qdrant"
 
 
+def _name_variants() -> list[str]:
+    """Model keys that differ only in punctuation, case, provider or a long tail."""
+    import itertools
+    import random
+
+    rng = random.Random(1234)
+    stems = [
+        "m-x",
+        "m_x",
+        "m.x",
+        "m/x",
+        "m x",
+        "mx",
+        "M-X",
+        "m--x",
+        "-m-x-",
+        "m-x-",
+        "bge/small-en",
+    ]
+    keys = {f"{p}:{stem}" for p, stem in itertools.product(("fake", "openai", "st"), stems)}
+    keys |= {"fake:" + "x" * n for n in (39, 40, 41, 200)}
+    keys |= {"fake:" + "x" * 60 + suffix for suffix in ("a", "b", "-a", "_a")}
+    alphabet = "ab-_./ :AB01"
+    while len(keys) < 2000:
+        keys.add("fake:" + "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 70))))
+    return sorted(keys)
+
+
 def test_qdrant_collection_names_cannot_collide():
-    names = {qdrant_module.collection_name(k) for k in ("fake:m-x", "fake:m_x", "openai:m-x")}
-    assert len(names) == 3 and all(n.startswith("omni_") for n in names)
-    assert len(qdrant_module.collection_name("fake:" + "x" * 200)) < 64
+    import re
+
+    keys = _name_variants()
+    names = [qdrant_module.collection_name(k) for k in keys]
+    assert len(set(names)) == len(keys)  # distinct keys, distinct collections
+    assert all(re.fullmatch(r"omni_[a-z0-9_]*_[0-9a-f]{8}", n) and len(n) < 64 for n in names)
+    assert names == [qdrant_module.collection_name(k) for k in keys]  # stable
 
 
-async def test_qdrant_scopes_every_filter_to_the_workspace(pool, qdrant_memory):
-    """The one helper every read and delete goes through always carries the workspace."""
+async def test_pgvector_table_names_cannot_collide(pool, workspace):
+    import re
+
+    store = get_vector_store(VectorStoreSpec(name="pgvector"), pool=pool)
+    tag = secrets.token_hex(4)
+    keys = [f"fake:fake-{tag}{sep}x" for sep in ("-", "_", ".", "/", "--", "")]
+    keys += [f"st:fake-{tag}-x", f"fake:fake-{tag}-" + "y" * 80, f"fake:fake-{tag}-" + "y" * 81]
+    for k in keys:
+        await store.ensure_collection(workspace.id, k, 3)
+    async with workspace_tx(pool, workspace.id) as conn:
+        rows = await conn.fetch(
+            "select model_key, table_name from embedding_models where model_key = any($1)", keys
+        )
+    tables = {r["model_key"]: r["table_name"] for r in rows}
+    assert set(tables) == set(keys) and len(set(tables.values())) == len(keys)
+    assert all(re.fullmatch(r"embeddings_[a-z0-9_]+", t) and len(t) <= 63 for t in tables.values())
+
+
+class _Spy:
+    """Wraps a Qdrant client and records the filter each call carried."""
+
+    FILTER_ARGS = ("scroll_filter", "count_filter", "query_filter", "facet_filter")
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.filters: list[tuple[str, object]] = []
+        self.payloads: list[dict] = []
+
+    def __getattr__(self, op: str):
+        method = getattr(self._inner, op)
+
+        async def call(*args, **kwargs):
+            for name in self.FILTER_ARGS:
+                if name in kwargs:
+                    self.filters.append((op, kwargs[name]))
+            if "points_selector" in kwargs:
+                self.filters.append((op, kwargs["points_selector"].filter))
+            if op == "upsert":
+                self.payloads += [p.payload for p in kwargs["points"]]
+            return await method(*args, **kwargs)
+
+        return call
+
+
+def _workspace_values(conditions) -> list[str]:
+    return [c.match.value for c in conditions or [] if getattr(c, "key", None) == "workspace_id"]
+
+
+async def test_qdrant_every_method_sends_the_workspace_condition(pool, qdrant_memory):
+    """Run every public method with another workspace's data present, and check
+    the filter each client call actually carried."""
     store = get_vector_store(VectorStoreSpec(name="qdrant"), pool=pool)
-    ws = uuid4()
-    built = store._scoped(ws)
-    assert [(c.key, c.match.value) for c in built.must] == [("workspace_id", str(ws))]
+    mine, theirs, key = uuid4(), uuid4(), "fake:fake-spy"
+    doc, other_doc = uuid4(), uuid4()
+    ids, other_ids = [uuid4(), uuid4()], [uuid4(), uuid4()]
+    await store.ensure_collection(theirs, key, 3)
+    await store.upsert(theirs, key, items(other_ids, VECTORS[:2], other_doc))
+
+    target = (get_settings().qdrant_url, get_settings().qdrant_location)
+    spy = _Spy(qdrant_module._clients[target])
+    qdrant_module._clients[target] = spy
+
+    await store.ensure_collection(mine, key, 3)
+    assert await store.missing(mine, key, ids + other_ids) == ids + other_ids
+    await store.upsert(mine, key, items(ids, VECTORS[:2], doc))
+    assert await store.missing(mine, key, ids + other_ids) == other_ids
+    assert [c for c, _ in await search(store, mine, key, QUERY)] == ids
+    assert await store.count_by_document(mine, key, HASH_A, [doc, other_doc]) == {doc: 2}
+    await store.delete_documents(mine, [doc, other_doc])
+
+    # Every data call carried a filter, and every filter names this workspace:
+    # in `must` for reads and deletes, in `must_not` only for the foreign-id count.
+    calls = {op for op, _ in spy.filters}
+    assert calls == {"scroll", "count", "query_points", "facet", "delete"}
+    for op, flt in spy.filters:
+        must, must_not = _workspace_values(flt.must), _workspace_values(flt.must_not)
+        if op == "count":
+            assert (must, must_not) == ([], [str(mine)]), op
+        else:
+            assert (must, must_not) == ([str(mine)], []), op
+    assert {p["workspace_id"] for p in spy.payloads} == {str(mine)}
+
+    # And the other workspace's vectors are untouched by all of the above.
+    assert await store.missing(theirs, key, other_ids) == []
+    assert await store.count_by_document(theirs, key, HASH_A, [other_doc]) == {other_doc: 2}
+
+
+class _RecordingClient:
+    """Stands in for a Qdrant server client: records calls, stores nothing."""
+
+    def __init__(self, existing: set[str], fail_index_once: bool = False) -> None:
+        self.collections = set(existing)
+        self.calls: list[tuple[str, str, str | None]] = []
+        self.fail_index_once = fail_index_once
+
+    async def collection_exists(self, name):
+        return name in self.collections
+
+    async def create_collection(self, name, vectors_config):
+        self.calls.append(("create_collection", name, None))
+        self.collections.add(name)
+
+    async def create_payload_index(self, name, field_name, field_schema):
+        if self.fail_index_once:
+            self.fail_index_once = False
+            raise ConnectionError("dropped")
+        self.calls.append(("create_payload_index", name, field_name))
+
+    async def get_collection(self, name):
+        from types import SimpleNamespace as NS
+
+        return NS(config=NS(params=NS(vectors=NS(size=3))))
+
+
+@pytest.fixture
+def qdrant_server(monkeypatch):
+    """Settings that select server mode; tests install their own client object."""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "qdrant_url", "http://qdrant.invalid:6333")
+    monkeypatch.setattr(settings, "qdrant_location", None)
+    qdrant_module.reset_clients()
+    yield (settings.qdrant_url, None)
+    qdrant_module.reset_clients()
+
+
+@pytest.mark.parametrize("already_exists", [False, True])
+async def test_qdrant_payload_indexes_are_ensured_for_new_and_existing_collections(
+    qdrant_server, already_exists
+):
+    key = "fake:fake-idx"
+    name = qdrant_module.collection_name(key)
+    client = _RecordingClient({name} if already_exists else set())
+    qdrant_module._clients[qdrant_server] = client
+    store = qdrant_module.QdrantStore(get_settings())
+
+    await store.ensure_collection(uuid4(), key, 3)
+    indexed = [f for op, n, f in client.calls if op == "create_payload_index" and n == name]
+    assert indexed == ["workspace_id", "document_id", "chunk_config_hash"]
+    assert (("create_collection", name, None) in client.calls) is (not already_exists)
+
+    # Cached per process after the first success: no repeat on the next call.
+    await store.ensure_collection(uuid4(), key, 3)
+    assert len([c for c in client.calls if c[0] == "create_payload_index"]) == 3
+
+
+async def test_qdrant_index_creation_is_retried_after_a_crash_between_the_two_steps(
+    qdrant_server,
+):
+    from omni_rag.vectorstores import VectorStoreUnavailable
+
+    key = "fake:fake-crash"
+    client = _RecordingClient(set(), fail_index_once=True)
+    qdrant_module._clients[qdrant_server] = client
+    store = qdrant_module.QdrantStore(get_settings())
+    with pytest.raises(VectorStoreUnavailable):
+        await store.ensure_collection(uuid4(), key, 3)  # collection made, indexes not
+    assert [c[0] for c in client.calls] == ["create_collection"]
+
+    await store.ensure_collection(uuid4(), key, 3)  # the collection exists now
+    assert [f for op, _, f in client.calls if op == "create_payload_index"] == [
+        "workspace_id",
+        "document_id",
+        "chunk_config_hash",
+    ]
+
+
+async def test_unreachable_qdrant_raises_a_typed_error_from_every_method(monkeypatch):
+    """A closed local port: nothing listens, so every call fails to connect."""
+    from omni_rag.vectorstores import VectorStoreUnavailable
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "qdrant_url", "http://127.0.0.1:9")
+    monkeypatch.setattr(settings, "qdrant_location", None)
+    qdrant_module.reset_clients()
+    try:
+        store = qdrant_module.QdrantStore(settings)
+        ws, key, doc = uuid4(), "fake:fake-down", uuid4()
+        attempts = {
+            "ensure_collection": store.ensure_collection(ws, key, 3),
+            "missing": store.missing(ws, key, [uuid4()]),
+            "upsert": store.upsert(ws, key, items([uuid4()], VECTORS[:1], doc)),
+            "search": search(store, ws, key, QUERY),
+            "count_by_document": store.count_by_document(ws, key, HASH_A, [doc]),
+            "delete_documents": store.delete_documents(ws, [doc]),
+        }
+        for method, call in attempts.items():
+            with pytest.raises(VectorStoreUnavailable) as err:
+                await call
+            assert err.value.provider == "qdrant", method
+            assert "127.0.0.1" not in str(err.value), method
+    finally:
+        qdrant_module.reset_clients()

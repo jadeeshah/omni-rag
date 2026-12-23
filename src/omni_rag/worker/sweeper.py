@@ -32,6 +32,10 @@ JOB_TIMEOUT_SECONDS = 900
 # is not picked up early.
 QUEUED_STALE_AFTER = timedelta(minutes=30)
 RUNNING_STALE_AFTER = timedelta(seconds=JOB_TIMEOUT_SECONDS + 120)
+# Far longer than any retry backoff, and long enough to sit out an ordinary
+# backlog: a generation job still `queued` after this was lost on its way to
+# the queue (or its retry was), and nothing will ever pick it up.
+GENERATION_QUEUED_STALE_AFTER = timedelta(hours=2)
 
 
 async def sweep_workspace(
@@ -41,6 +45,7 @@ async def sweep_workspace(
     *,
     queued_stale_after: timedelta = QUEUED_STALE_AFTER,
     running_stale_after: timedelta = RUNNING_STALE_AFTER,
+    generation_queued_stale_after: timedelta = GENERATION_QUEUED_STALE_AFTER,
 ) -> dict[str, int]:
     """Returns how many jobs were re-enqueued and how many were failed for good."""
     async with workspace_tx(pool, workspace_id) as conn:
@@ -51,15 +56,22 @@ async def sweep_workspace(
             running_stale_after,
         )
         # Eval generation keeps its progress in the job payload and is not
-        # re-run by the sweeper: a run whose worker died is failed for good, and
-        # a new generate request picks up the passages it had not covered.
+        # re-run by the sweeper: a run whose worker died, or a job that never
+        # reached the queue, is failed for good. A new generate request picks up
+        # the passages it had not covered. (While such a job is still counted as
+        # active it also blocks new requests for its eval set.)
         dead_generation = await conn.fetch(
-            "update jobs set status = 'failed', finished_at = now(),"
-            " error = 'worker stopped responding (no result recorded)'"
-            " where kind = $1 and status = 'running' and started_at < now() - $2::interval"
+            "update jobs set status = 'failed', finished_at = now(), error = case status"
+            "  when 'running' then 'worker stopped responding (no result recorded)'"
+            "  else 'never picked up by a worker (lost on its way to the queue)' end"
+            " where kind = $1 and ("
+            "  (status = 'running' and started_at < now() - $2::interval)"
+            "  or (status = 'queued'"
+            "      and coalesce(finished_at, created_at) < now() - $3::interval))"
             " returning id",
             GENERATE_JOB_KIND,
             running_stale_after,
+            generation_queued_stale_after,
         )
     released: list[UUID] = []  # back to queued; known not to be running
     failed = len(dead_generation)
